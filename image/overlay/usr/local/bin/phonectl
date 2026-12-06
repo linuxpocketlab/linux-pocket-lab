@@ -1,0 +1,4128 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""phonectl — the single control point of Linux Pocket Lab.
+
+The nav bar, gestures, voice and agents (over SSH) all call phonectl verbs.
+Stdlib only. Run `phonectl help` for the list of verbs.
+"""
+import contextlib
+import fcntl
+import fnmatch
+import getpass
+import glob
+import hashlib
+import html
+import io
+import ipaddress
+import json
+import os
+import pwd
+import re
+import select
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import tomllib
+import unicodedata
+from pathlib import Path
+
+UID = os.getuid()
+RUN_DIR = Path(f"/run/user/{UID}")
+HOME = Path.home()
+USER_DIR = HOME / ".config/lpl"      # the user layer (ADR 0020), a git repository
+USER_BIN = HOME / ".local/bin"       # the other half of the user layer
+APP_DIRS = [Path("/usr/share/lpl/apps"), USER_DIR / "apps"]
+HOOK_DIRS = [Path("/usr/share/lpl/hooks"), USER_DIR / "hooks"]
+SESSION = "main"          # tmux session shown in the main terminal
+KBD = "wvkbd-mobintl"     # on-screen keyboard process
+BROWSER_APP_ID = "lpl-browser"
+TERM_APP_ID = "lpl-main"   # the main terminal's sway window
+# Workspaces (sway config): the main terminal's, and the browser overlay's (ADR 0017).
+MAIN_WORKSPACE, OVERLAY_WORKSPACE = "1", "web"
+DEVICE_CONF = Path("/etc/lpl/device.conf")
+# What ~/.config/lpl/device.conf may override. Not lock_on_start / vnc_while_locked: an
+# imported archive or a script must not weaken the lock (ADR 0020).
+USER_DEVICE_KEYS = {"internal_output", "notch_height", "statusbar_inset", "browser_preload",
+                    "nav_flash_ms", "suspend_when_locked", "suspend_delay",
+                    "lock_screen_timeout"}
+INTERNAL_TYPES = ("DSI", "eDP", "LVDS")   # connector types of built-in panels
+# Release images (ADR 0022): no PIN yet. While this exists the session starts locked,
+# whatever lock_on_start says, and the lock screen asks for a new PIN first.
+FIRST_START = Path("/var/lib/lpl/first-start")
+# ... and no admin (root) password yet: the main terminal runs `phonectl setup` until it
+# is set; nothing else that opens a shell, an app or the browser works (SETUP_VERBS).
+SETUP_ADMIN = Path("/var/lib/lpl/first-start-admin")
+FIRST_START_HELPER = "/usr/share/lpl/first-start.py"
+
+
+# ---------- helpers ----------
+
+def die(msg, code=1):
+    print(f"phonectl: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+# sudo asks for root's password (ADR 0020), except `timedatectl set-timezone` and
+# `systemctl suspend|reboot|poweroff` (ADR 0021).
+SUDO_HELP = ("sudo asks for root's password (the admin password): run this in a terminal.\n"
+             "  No password yet? Set one from the laptop: ssh -t root@PHONE passwd")
+
+
+def sudo(why, *cmd, **kwargs):
+    """Run cmd as root; sudo asks for root's password on the terminal, saying why."""
+    return subprocess.run(["sudo", "-p", f"root's password ({why}): ", *cmd], **kwargs)
+
+
+def session_env(uid=UID):
+    """Environment that reaches the running sway/Wayland session, also from SSH. uid:
+    another user's session (root looking at the phone user's, debug snapshot)."""
+    env = dict(os.environ)
+    run_dir = Path(f"/run/user/{uid}")
+    if uid != UID:                           # not the caller's own session variables
+        for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "SWAYSOCK",
+                    "WAYLAND_DISPLAY"):
+            env.pop(key, None)
+    env.setdefault("XDG_RUNTIME_DIR", str(run_dir))
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={run_dir}/bus")
+    if "SWAYSOCK" not in env:
+        socks = sorted(glob.glob(str(run_dir / "sway-ipc.*.sock")))
+        if socks:
+            env["SWAYSOCK"] = socks[-1]
+    if "WAYLAND_DISPLAY" not in env:
+        socks = sorted(p for p in glob.glob(str(run_dir / "wayland-*")) if not p.endswith(".lock"))
+        if socks:
+            env["WAYLAND_DISPLAY"] = os.path.basename(socks[0])
+    return env
+
+
+def run(cmd, capture=False):
+    return subprocess.run(cmd, env=session_env(), capture_output=capture, text=True)
+
+
+def output_of_any(cmd):
+    """stdout of cmd whatever its exit status, or None if the program is missing."""
+    try:
+        return run(cmd, capture=True).stdout
+    except FileNotFoundError:
+        return None
+
+
+def output_of(cmd):
+    """stdout of cmd, or None if it fails or the program is missing."""
+    try:
+        r = run(cmd, capture=True)
+    except FileNotFoundError:
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def read(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return None
+
+
+def read_conf(path):
+    """key=value lines of a settings file ({} if missing or unreadable)."""
+    conf = {}
+    try:                       # a broken user file must never stop e.g. the lock
+        text = path.read_text(errors="replace") if path.is_file() else ""
+    except OSError:
+        text = ""
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and not key.strip().startswith("#"):
+            conf[key.strip()] = value.strip()
+    return conf
+
+
+def device_conf():
+    """Settings from /etc/lpl/device.conf, then the user layer's overrides of the keys
+    in USER_DEVICE_KEYS."""
+    user = read_conf(USER_DIR / "device.conf")
+    return read_conf(DEVICE_CONF) | {k: v for k, v in user.items() if k in USER_DEVICE_KEYS}
+
+
+def pids(name):
+    out = output_of(["pgrep", "-x", name])
+    return [int(p) for p in out.split()] if out else []
+
+
+def tmux_client():
+    out = output_of(["tmux", "list-clients", "-t", SESSION, "-F", "#{client_name}"])
+    return out.split()[0] if out and out.split() else None
+
+
+# ---------- status ----------
+
+# ---------- battery ----------
+# The gauge's current_now is a short-window value (on the phone 1.5-1.7x the real average
+# with the screen on, 2026-12-02): the average comes from charge_now over time. Samples
+# (boot clock, charge, status) are kept while anything reads the battery: the status bar
+# does every 10 s while the screen is on; a dark stretch counts between two samples.
+
+POWER_SUPPLY = Path(os.environ.get("LPL_POWER_SUPPLY", "/sys/class/power_supply"))  # tests
+BATTERY_SAMPLES = RUN_DIR / "lpl-battery.json"
+SAMPLE_EVERY, SAMPLES_KEEP = 60, 12 * 3600    # seconds
+AVERAGE_MIN = 10 * 60                         # the average spans at least this
+BATTERY_USAGE = "usage: phonectl battery [--json]"
+
+
+def sysfs_int(path):
+    value = read(path)
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def battery_dir():
+    return next((d for d in sorted(POWER_SUPPLY.glob("*"))
+                 if read(d / "type") == "Battery"), None)
+
+
+def battery():
+    """What the status bar shows: name, percent, status (also records a sample)."""
+    d = battery_dir()
+    if d is None:
+        return None
+    cap = read(d / "capacity")
+    status = read(d / "status")
+    battery_samples(sysfs_int(d / "charge_now"), status)
+    return {"name": d.name, "percent": int(cap) if cap and cap.isdigit() else None,
+            "status": status}
+
+
+def battery_samples(charge, status):
+    """The samples, oldest first, with a new one if the last is SAMPLE_EVERY old."""
+    now = time.clock_gettime(time.CLOCK_BOOTTIME)
+    try:
+        samples = json.loads(BATTERY_SAMPLES.read_text())
+    except (OSError, ValueError):
+        samples = []
+    samples = [x for x in samples if isinstance(x, list) and len(x) == 3
+               and isinstance(x[0], (int, float)) and now - SAMPLES_KEEP <= x[0] <= now]
+    if charge is not None and (not samples or now - samples[-1][0] >= SAMPLE_EVERY):
+        samples.append([round(now, 1), charge, status])
+        try:
+            tmp = BATTERY_SAMPLES.with_name(f".{BATTERY_SAMPLES.name}.{os.getpid()}")
+            tmp.write_text(json.dumps(samples))
+            tmp.replace(BATTERY_SAMPLES)
+        except OSError:
+            pass
+    return samples, now
+
+
+def battery_average(charge, status):
+    """(mA, + = into the battery; minutes) from charge_now since the newest sample at
+    least AVERAGE_MIN old, with the same status all along; (None, None) without one."""
+    samples, now = battery_samples(charge, status)
+    if charge is None:
+        return None, None
+    for t, c, st in reversed(samples):
+        if st != status:
+            break
+        if now - t >= AVERAGE_MIN:
+            return round((charge - c) / 1000 / ((now - t) / 3600)), round((now - t) / 60)
+    return None, None
+
+
+def battery_info():
+    d = battery_dir()
+    if d is None:
+        return {"available": False}
+    status = read(d / "status")
+    value = {k: sysfs_int(d / k) for k in
+             ("capacity", "voltage_now", "current_now", "charge_now", "charge_full",
+              "charge_full_design", "temp")}
+    current = value["current_now"]               # µA; the sign differs between drivers
+    if current is not None:
+        current = -abs(current) if status == "Discharging" else (
+            abs(current) if status == "Charging" else current)
+    volts = value["voltage_now"] / 1e6 if value["voltage_now"] else None
+    mah = {k: round(value[k] / 1000) if value[k] is not None else None
+           for k in ("charge_now", "charge_full", "charge_full_design")}
+    average, minutes = battery_average(value["charge_now"], status)
+    # time left: to empty while discharging, to full while charging; the average first
+    rate = average if average else (round(current / 1000) if current else None)
+    hours = None
+    if rate and rate < 0 and mah["charge_now"] is not None:
+        hours = mah["charge_now"] / -rate
+    elif rate and rate > 0 and status == "Charging" and None not in (mah["charge_now"],
+                                                                     mah["charge_full"]):
+        hours = max(mah["charge_full"] - mah["charge_now"], 0) / rate
+    return {"available": True, "name": d.name, "percent": value["capacity"],
+            "status": status,
+            "voltage_v": round(volts, 2) if volts else None,
+            "current_ma": round(current / 1000) if current is not None else None,
+            "power_w": round(abs(current) / 1e6 * volts, 2) if current is not None and volts else None,
+            "average_ma": average, "average_minutes": minutes,
+            "time_left_h": round(hours, 1) if hours is not None else None,
+            "time_left_from": None if hours is None else "average" if average else "now",
+            "charge_mah": mah["charge_now"], "full_mah": mah["charge_full"],
+            "design_mah": mah["charge_full_design"],
+            "health_percent": round(100 * value["charge_full"] / value["charge_full_design"])
+            if value["charge_full"] and value["charge_full_design"] else None,
+            "temperature_c": value["temp"] / 10 if value["temp"] is not None else None}
+
+
+def cmd_battery(args):
+    if not set(args) <= {"--json"}:
+        die(BATTERY_USAGE)
+    b = battery_info()
+    if args:
+        print(json.dumps(b, indent=2))
+        return
+    if not b["available"]:
+        print("battery: none")
+        return
+
+    def ma(x):
+        return f"{x:+d} mA" if x is not None else "?"
+    print(f"battery: {b['percent']}%, {(b['status'] or '?').lower()}"
+          + (f", {b['voltage_v']:.2f} V" if b["voltage_v"] else ""))
+    print(f"now:     {ma(b['current_ma'])}" + (f", {b['power_w']:.2f} W" if b["power_w"] else "")
+          + "  (a short-window reading)")
+    print("average: " + (f"{ma(b['average_ma'])} over {b['average_minutes']} min (charge counter)"
+                         if b["average_ma"] is not None else
+                         f"not yet (needs {AVERAGE_MIN // 60} min of samples)"))
+    if b["time_left_h"] is not None:
+        what = "to empty" if b["status"] != "Charging" else "to full"
+        print(f"left:    {b['time_left_h']} h {what} (at the {'average' if b['time_left_from'] == 'average' else 'current reading'})")
+    if b["charge_mah"] is not None:
+        print(f"charge:  {b['charge_mah']} of {b['full_mah']} mAh"
+              + (f" (design {b['design_mah']}: {b['health_percent']}%)" if b["health_percent"] else ""))
+
+
+def drm_connectors():
+    """Connected DRM connectors in kernel order, e.g. ["DSI-1", "DP-1"] (works without sway)."""
+    found = []
+    for d in glob.glob("/sys/class/drm/card*-*"):
+        if read(f"{d}/status") != "connected":
+            continue
+        card, _, name = os.path.basename(d).partition("-")
+        cid = read(f"{d}/connector_id")
+        found.append((int(card.removeprefix("card")), int(cid) if cid and cid.isdigit() else 0, name))
+    return [name for *_, name in sorted(found)]
+
+
+def internal_output(sway_outputs=None):
+    """Name of the built-in screen: device.conf internal_output=, else the first connected
+    DSI/eDP/LVDS connector, else the first connected connector (else sway's first output)."""
+    name = device_conf().get("internal_output")
+    if name:
+        return name
+    names = drm_connectors() or [o["name"] for o in (sway_outputs or [])]
+    for n in names:
+        if n.startswith(INTERNAL_TYPES):
+            return n
+    return names[0] if names else None
+
+
+def outputs():
+    out = output_of(["swaymsg", "-r", "-t", "get_outputs"])
+    if not out:
+        return None
+    raw = json.loads(out)
+    internal = internal_output(raw)
+    result = []
+    for o in raw:
+        mode = o.get("current_mode") or {}
+        result.append({"name": o.get("name"),
+                       "active": o.get("active"),
+                       "internal": o.get("name") == internal,
+                       "scale": o.get("scale"),
+                       "mode": f"{mode['width']}x{mode['height']}" if mode else None})
+    return result
+
+
+def windows():
+    out = output_of(["tmux", "list-windows", "-t", SESSION,
+                     "-F", "#{window_index}\t#{window_name}\t#{window_active}"])
+    if out is None:
+        return None
+    result = []
+    for line in out.splitlines():
+        index, name, active = line.split("\t")
+        result.append({"index": int(index), "name": name, "active": active == "1"})
+    return result
+
+
+def network():
+    out = output_of(["ip", "-j", "addr"])
+    if not out:
+        return None
+    return {i["ifname"]: [a["local"] for a in i.get("addr_info", [])]
+            for i in json.loads(out) if i.get("ifname") != "lo"}
+
+
+def status_dict():
+    uptime = read("/proc/uptime")
+    return {
+        "hostname": os.uname().nodename,
+        "uptime_s": int(float(uptime.split()[0])) if uptime else None,
+        "sway_running": bool(pids("sway")),
+        "keyboard_running": bool(pids(KBD)),
+        "battery": battery(),
+        "network": network(),
+        "wifi": wifi_status(),
+        "outputs": outputs(),
+        "windows": windows(),
+        "setup": setup_state(),
+    }
+
+
+def cmd_status(args):
+    st = status_dict()
+    if "--json" in args:
+        print(json.dumps(st, indent=2))
+        return
+    for key, value in st.items():
+        print(f"{key}: {json.dumps(value) if isinstance(value, (dict, list)) else value}")
+
+
+# ---------- main terminal: keyboard focus ----------
+# Whenever the terminal is shown it has the keyboard: every verb that shows it focuses it
+# explicitly, and the sway config focuses a new main terminal.
+
+def sway_nodes():
+    """Every node of sway's tree, each with the name of its "workspace"."""
+    out = output_of(["swaymsg", "-r", "-t", "get_tree"])
+    stack = [(json.loads(out), None)] if out else []
+    while stack:
+        node, workspace = stack.pop()
+        if node.get("type") == "workspace":
+            workspace = node.get("name")
+        yield node | {"workspace": workspace}
+        stack += [(n, workspace) for n in node.get("nodes", []) + node.get("floating_nodes", [])]
+
+
+def overlay_visible():
+    raw = output_of(["swaymsg", "-r", "-t", "get_workspaces"])
+    return any(w["name"] == OVERLAY_WORKSPACE and w["visible"] for w in json.loads(raw or "[]"))
+
+
+def focus_terminal():
+    """Show the main terminal and give it the keyboard (without one: its empty workspace).
+    The phone's terminal comes first; one that ended up on the overlay's workspace is moved
+    back (a second one on another display stays where it is)."""
+    terms = [n for n in sway_nodes() if n.get("app_id") == TERM_APP_ID]
+    if not terms:
+        run(["swaymsg", "workspace", MAIN_WORKSPACE], capture=True)
+        return
+    rank = {MAIN_WORKSPACE: 0, OVERLAY_WORKSPACE: 1}
+    term = min(terms, key=lambda n: (rank.get(n["workspace"], 2), -n["id"]))
+    move = (f"move container to workspace {MAIN_WORKSPACE}, "
+            if term["workspace"] == OVERLAY_WORKSPACE else "")
+    run(["swaymsg", f"[con_id={term['id']}] {move}focus"], capture=True)
+
+
+def show_terminal():
+    """focus_terminal(); True if this left the browser overlay."""
+    overlay = overlay_visible()
+    focus_terminal()
+    return overlay
+
+
+def start_lock_wanted():
+    """The session starts locked: lock_on_start=yes (ADR 0014), or the first start of a
+    release image, which has no PIN yet (ADR 0022)."""
+    return device_conf().get("lock_on_start", "no") == "yes" or FIRST_START.exists()
+
+
+def start_lock_pending():
+    """The session must start locked and its lock never held: nothing may start (ADR 0014)."""
+    sock = os.path.basename(session_env().get("SWAYSOCK", ""))
+    return start_lock_wanted() and not start_lock_marker(sock).exists()
+
+
+def tmux_command():
+    """The main tmux session. -u: also in a session started without a UTF-8 locale."""
+    return ["tmux", "-u", "new-session", "-A", "-s", SESSION]
+
+
+def terminal_command():
+    """The main terminal: tmux, or `phonectl setup` while the first start isn't finished
+    (ADR 0022; foot's own new-terminal key is off then: no way around the setup)."""
+    if SETUP_ADMIN.exists():
+        return ["foot", "-a", TERM_APP_ID, f"--config={foot_config(setup=True)}",
+                "env", "LPL_SETUP_TERMINAL=1", "phonectl", "setup"]
+    return ["foot", "-a", TERM_APP_ID, f"--config={foot_config()}", *tmux_command()]
+
+
+def cmd_term(args):
+    if args:
+        die("usage: phonectl term")
+    if start_lock_pending():
+        die("the screen was never locked (lock_on_start=yes): not starting a terminal")
+    os.execvp("foot", terminal_command())
+
+
+def terminal_running():
+    """The main terminal's window and the tmux session in it are both there (during the
+    first-start setup: the window, which runs `phonectl setup`, not tmux)."""
+    window = any(n.get("app_id") == TERM_APP_ID for n in sway_nodes())
+    return window and (SETUP_ADMIN.exists() or tmux_client() is not None)
+
+
+def ensure_terminal():
+    """Start the main terminal again if it or the session is gone (all its shells exited);
+    True if the session is a new one."""
+    with open(RUN_DIR / "lpl-terminal-start.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)                  # two taps, one terminal
+        if terminal_running():
+            return False
+        if start_lock_pending():
+            die("the screen was never locked (lock_on_start=yes): not starting a terminal")
+        new = windows() is None
+        run(["swaymsg", "workspace", MAIN_WORKSPACE], capture=True)   # opens there
+        r = run(["swaymsg", "exec", "phonectl term"], capture=True)
+        if r.returncode != 0:
+            die("sway not reachable: can't start the terminal")
+        for _ in range(100):
+            if terminal_running():
+                return new
+            time.sleep(0.1)
+    die("the main terminal did not start (see ~/.cache/sway.log)")
+
+
+# ---------- windows (tmux) ----------
+
+
+def cmd_win(args):
+    sub = args[0] if args else "list"
+    if sub == "list":
+        w = windows()
+        if w is None:
+            die(f"tmux session '{SESSION}' not running")
+        if "--json" in args:
+            print(json.dumps(w, indent=2))
+        else:
+            for x in w:
+                print(f"{'*' if x['active'] else ' '} {x['index']} {x['name']}")
+    elif sub in ("next", "prev"):
+        close_launcher()             # not behind the popup
+        # from the browser overlay the first press only goes back to the terminal
+        if not show_terminal():
+            run(["tmux", f"{'next' if sub == 'next' else 'previous'}-window", "-t", SESSION])
+    elif sub == "go" and len(args) > 1:
+        show_terminal()
+        run(["tmux", "select-window", "-t", f"{SESSION}:{args[1]}"])
+    else:
+        die("usage: phonectl win list [--json] | next | prev | go N")
+
+
+# ---------- terminal font size ----------
+# A setting of the user layer (FONT_CONF: size=N) over foot's configured font. foot reads
+# one config file only, so the main terminal gets a generated one (foot_config). foot can't
+# reload it: a change restarts the terminal window; tmux keeps everything.
+
+FONT_CONF = USER_DIR / "font.conf"
+FONT_SIZES, FONT_DEFAULT = range(5, 33), 9
+FONT_USAGE = (f"usage: phonectl font bigger | smaller | set N ({FONT_SIZES[0]}-{FONT_SIZES[-1]})"
+              " | get [--json]")
+FOOT_SYSTEM = Path("/etc/xdg/foot/foot.ini")
+FOOT_USER = HOME / ".config/foot/foot.ini"
+FOOT_GENERATED = RUN_DIR / "lpl-foot.ini"
+
+
+def foot_font():
+    """The first configured font (the user's foot.ini, else the system's)."""
+    for path in (FOOT_USER, FOOT_SYSTEM):
+        value = read_conf(path).get("font")
+        if value:
+            return value.split(",")[0].strip()
+    return "monospace"
+
+
+def foot_config(setup=False):
+    """Write the main terminal's foot config and return its path: the system's settings,
+    the user's own foot.ini on top, then the size of `phonectl font`. setup: also no
+    spawn-terminal key (Ctrl+Shift+N would open a shell beside `phonectl setup`)."""
+    lines = ["# generated by phonectl for the main terminal; settings: ~/.config/foot/foot.ini"]
+    lines += [f"include={path}" for path in (FOOT_SYSTEM, FOOT_USER) if path.is_file()]
+    size = font_size_set()
+    if size:
+        lines += ["[main]", f"font={font_spec(size)}"]
+    if setup:
+        lines += ["[key-bindings]", "spawn-terminal=none"]
+    FOOT_GENERATED.write_text("\n".join(lines) + "\n")
+    return FOOT_GENERATED
+
+
+def font_spec(size):
+    parts = [p for p in foot_font().split(":") if not p.startswith(("size=", "pixelsize="))]
+    return ":".join(parts + [f"size={size}"])
+
+
+def font_size_set():
+    value = read_conf(FONT_CONF).get("size", "")
+    return int(value) if value.isdigit() and int(value) in FONT_SIZES else None
+
+
+def font_size():
+    size = font_size_set()
+    if size:
+        return size
+    match = re.search(r":size=(\d+)", foot_font())
+    return int(match[1]) if match else FONT_DEFAULT
+
+
+def apply_font():
+    """Replace the main terminal's windows by ones with the new font (new first, so the
+    session never goes without a client)."""
+    old = [n["id"] for n in sway_nodes() if n.get("app_id") == TERM_APP_ID]
+    if not old:
+        return                         # the next terminal gets it
+    run(["swaymsg", "workspace", MAIN_WORKSPACE], capture=True)
+    run(["swaymsg", "exec", "phonectl term"], capture=True)
+    for _ in range(100):
+        if any(n.get("app_id") == TERM_APP_ID and n["id"] not in old for n in sway_nodes()):
+            break
+        time.sleep(0.1)
+    else:
+        die("the new terminal did not start; the old one keeps the old size")
+    for con_id in old:
+        run(["swaymsg", f"[con_id={con_id}] kill"], capture=True)
+    focus_terminal()
+
+
+def font_changed():
+    """The main terminal's font config is no longer the one it was started with (the
+    user layer was replaced: user import). Writes the new one."""
+    try:
+        before = FOOT_GENERATED.read_text()
+    except OSError:
+        return False
+    return foot_config().read_text() != before
+
+
+def cmd_font(args):
+    sub = args[0] if args else "get"
+    if sub == "get" and set(args[1:]) <= {"--json"}:
+        if "--json" in args:
+            # font: what the main terminal is started with (configured font, this size)
+            print(json.dumps({"size": font_size(), "set": font_size_set() is not None,
+                              "font": font_spec(font_size())}))
+        else:
+            print(font_size())
+        return
+    if sub in ("bigger", "smaller") and len(args) == 1:
+        size = font_size() + (1 if sub == "bigger" else -1)
+        size = min(max(size, FONT_SIZES[0]), FONT_SIZES[-1])
+    elif sub == "set" and len(args) == 2 and args[1].isdigit() and int(args[1]) in FONT_SIZES:
+        size = int(args[1])
+    else:
+        die(FONT_USAGE)
+    # `set` also applies an unchanged size: it picks up an edited foot.ini
+    if sub == "set" or size != font_size_set():
+        FONT_CONF.parent.mkdir(parents=True, exist_ok=True)
+        FONT_CONF.write_text(f"# terminal font size (phonectl font)\nsize={size}\n")
+        if not start_lock_pending():
+            apply_font()
+    print(size)
+
+
+# ---------- on-screen keyboard ----------
+
+KEY_ENTER, KEY_Q, KEY_A, KEY_Z, KEY_SPACE = 28, 16, 30, 44, 57   # linux/input-event-codes.h
+
+
+def hw_keyboards():
+    """Full hardware keyboards {sysfs path: name} from /proc/bus/input/devices: devices
+    with letter keys, space and Enter. Leaves out power/volume buttons (which sway also
+    lists as keyboards) and virtual keyboards such as wvkbd (no kernel device)."""
+    found = {}
+    for block in (read("/proc/bus/input/devices") or "").split("\n\n"):
+        name = sysfs = None
+        keys = 0
+        for line in block.splitlines():
+            if line.startswith("N: Name="):
+                name = line.removeprefix("N: Name=").strip('"')
+            elif line.startswith("S: Sysfs="):
+                sysfs = line.removeprefix("S: Sysfs=")
+            elif line.startswith("B: KEY="):     # bitmap, one hex word per long, MSB first
+                for word in line.removeprefix("B: KEY=").split():
+                    keys = (keys << 64) | int(word, 16)
+        if name and all(keys >> k & 1 for k in (KEY_ENTER, KEY_Q, KEY_A, KEY_Z, KEY_SPACE)):
+            found[sysfs or name] = name
+    return found
+
+
+def osk_signal(sub):
+    sigs = {"show": signal.SIGUSR2, "hide": signal.SIGUSR1, "toggle": signal.SIGRTMIN}
+    for pid in pids(KBD):
+        os.kill(pid, sigs[sub])
+
+
+def kbd_restart():
+    """(Re)start the keyboard on the built-in screen. wvkbd stays on the output it started
+    on; if that output goes away it moves to another one and stays there (ADR 0005)."""
+    for pid in pids(KBD):
+        os.kill(pid, signal.SIGTERM)
+    run(["swaymsg", "exec", "/usr/share/lpl/kbd.sh"], capture=True)
+
+
+def cmd_kbd(args):
+    sub = args[0] if args else "toggle"
+    if sub == "restart":
+        return kbd_restart()
+    if sub not in ("show", "hide", "toggle"):
+        die("usage: phonectl kbd show | hide | toggle | restart")
+    if not pids(KBD):
+        die(f"{KBD} is not running")
+    osk_signal(sub)
+    # no window has the keyboard (e.g. an empty workspace): give it to the terminal; a
+    # focused browser keeps it
+    if not any(n.get("focused") and "pid" in n for n in sway_nodes()):
+        focus_terminal()
+
+
+# ---------- apps ----------
+
+def load_apps():
+    apps = {}
+    for d in APP_DIRS:              # later dirs override earlier ones
+        for f in sorted(d.glob("*.toml")):
+            try:
+                data = tomllib.loads(f.read_text())
+            except (OSError, tomllib.TOMLDecodeError) as e:
+                print(f"phonectl: skipping {f}: {e}", file=sys.stderr)
+                continue
+            name = data.get("name", f.stem)
+            data.setdefault("title", name)
+            data.setdefault("type", "tui")
+            if data.get("instances") not in ("single", "multi"):
+                if "instances" in data:
+                    print(f"phonectl: {f}: instances must be \"single\" or \"multi\"; "
+                          "using single", file=sys.stderr)
+                data["instances"] = "single"
+            apps[name] = data
+    return apps
+
+
+def open_app(app, new_session=False, instances=None):
+    """A tui app: instances "single" focuses its window if one runs, else opens one;
+    "multi" always opens a new window. instances: the manifest's unless given (⌂ passes
+    "single": back to the shell, not a new one)."""
+    name, cmd = app["name"], app["command"]
+    if app["type"] == "gui":
+        run(["swaymsg", "exec", cmd])
+        return
+    show_terminal()
+    if new_session and name == "shell":
+        # the new session's first window is a shell already
+        run(["tmux", "rename-window", "-t", SESSION, name])
+        return
+    w = windows() or []
+    existing = [x for x in w if x["name"] == name]
+    if existing and (instances or app["instances"]) == "single":
+        run(["tmux", "select-window", "-t", f"{SESSION}:{existing[0]['index']}"])
+    else:
+        run(["tmux", "new-window", "-t", SESSION, "-n", name, cmd])
+
+
+# The launcher: a text-mode picker with one finger-sized box per app, in a tmux popup on
+# the main terminal. It holds LAUNCHER_LOCK while it is open.
+LAUNCHER_LOCK = RUN_DIR / "lpl-launcher.lock"
+BOX_HEIGHT, BOX_COLUMNS = 3, 2
+
+
+def launcher_open():
+    with open(LAUNCHER_LOCK, "a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def close_launcher():
+    """Close the launcher popup if it is open; True if it was."""
+    client = tmux_client()
+    if not launcher_open() or not client:
+        return False
+    run(["tmux", "display-popup", "-C", "-c", client], capture=True)
+    return True
+
+
+def launcher_ui(screen, apps):
+    """Draw the boxes; return the chosen app's name (tap, or arrows + Enter), None to
+    close (q, Esc). Taps count on release, so nothing of them reaches the terminal."""
+    import curses
+    curses.mousemask(curses.ALL_MOUSE_EVENTS)
+    curses.mouseinterval(0)                          # press and release as they come
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    names, selected, top = list(apps), None, 0
+    while True:
+        height, width = screen.getmaxyx()
+        box = width // BOX_COLUMNS
+        shown = max(1, height // BOX_HEIGHT)         # rows of boxes that fit
+        rows = (len(names) + BOX_COLUMNS - 1) // BOX_COLUMNS
+        top = max(0, min(top, rows - shown))
+        screen.erase()
+        for i, name in enumerate(names):
+            row, col = divmod(i, BOX_COLUMNS)
+            if not top <= row < top + shown:
+                continue
+            app, inner = apps[name], box - 2
+            label = f" {app.get('glyph', ' ')}  {app['title']}"[:inner].ljust(inner)
+            y, x = (row - top) * BOX_HEIGHT, col * box
+            attr = curses.A_REVERSE if i == selected else curses.A_NORMAL
+            for dy, line in enumerate(("┌" + "─" * inner + "┐", "│" + label + "│",
+                                       "└" + "─" * inner + "┘")):
+                try:
+                    screen.addstr(y + dy, x, line, attr | (curses.A_BOLD if dy == 1 else 0))
+                except curses.error:                 # a popup smaller than a box
+                    pass
+        screen.refresh()
+        key = screen.getch()
+        if key in (ord("q"), 27):
+            return None
+        if key in (10, 13, curses.KEY_ENTER) and selected is not None:
+            return names[selected]
+        steps = {curses.KEY_LEFT: -1, curses.KEY_RIGHT: 1, curses.KEY_UP: -BOX_COLUMNS,
+                 curses.KEY_DOWN: BOX_COLUMNS, 9: 1}
+        if key in steps and names:
+            selected = 0 if selected is None else (selected + steps[key]) % len(names)
+            row = selected // BOX_COLUMNS
+            top = min(max(top, row - shown + 1), row)
+        if key == curses.KEY_MOUSE:
+            try:
+                _, x, y, _, state = curses.getmouse()
+            except curses.error:
+                continue
+            if state & curses.BUTTON4_PRESSED:       # wheel / swipe: scroll
+                top -= 1
+            elif state & curses.BUTTON5_PRESSED:
+                top += 1
+            elif state & (curses.BUTTON1_RELEASED | curses.BUTTON1_CLICKED):
+                i = (top + y // BOX_HEIGHT) * BOX_COLUMNS + x // box
+                if x < box * BOX_COLUMNS and y < shown * BOX_HEIGHT and i < len(names):
+                    return names[i]
+
+
+def pick_app(apps):
+    import curses
+    if not sys.stdin.isatty():
+        die("app pick needs a terminal (the popup: phonectl app menu)")
+    os.environ.setdefault("ESCDELAY", "25")
+    with open(LAUNCHER_LOCK, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        choice = curses.wrapper(launcher_ui, apps)
+        if choice:
+            open_app(apps[choice])
+
+
+def cmd_app(args):
+    apps = load_apps()
+    sub = args[0] if args else "list"
+    if sub == "list":
+        if "--json" in args:
+            print(json.dumps(list(apps.values()), indent=2))
+        else:
+            for a in apps.values():
+                print(f"{a.get('glyph', ' ')} {a['name']:<12} {a['title']}")
+    elif sub == "open" and len(args) in (2, 3) and args[2:] in ([], ["--focus"], ["--new"]):
+        # --focus / --new: as instances = "single" / "multi", whatever the manifest says
+        if args[1] not in apps:
+            die(f"unknown app '{args[1]}' (see: phonectl app list)")
+        close_launcher()
+        mode = {"--focus": "single", "--new": "multi"}.get(args[2]) if len(args) == 3 else None
+        open_app(apps[args[1]], new_session=ensure_terminal(), instances=mode)
+    elif sub == "menu":
+        # Popup in the main terminal; works from the nav bar or over SSH. Again while it
+        # is shown: close it. (Behind the browser overlay: show it.)
+        ensure_terminal()
+        if not show_terminal() and close_launcher():
+            return
+        client = tmux_client()
+        cmd = ["tmux", "display-popup", "-E", "-w", "95%", "-h", "80%"]
+        if client:
+            cmd += ["-c", client]
+        run(cmd + ["phonectl app pick"])
+    elif sub == "pick":
+        pick_app(apps)
+    else:
+        die("usage: phonectl app list [--json] | open NAME [--focus|--new] | menu | pick")
+
+
+# ---------- browser overlay (ADR 0010: Firefox ESR) ----------
+# The sway rule for app_id lpl-browser moves the window to the "web" workspace (overlay):
+# showing / hiding it switches between that and the terminal's workspace. `browser window`
+# tiles it next to the terminal (dock mode); `toggle` puts it back.
+
+# Own profile: lets us add userChrome.css (no minimum window width, so Firefox fits a
+# narrow phone screen at the real output scale) and keeps agents on a known profile.
+BROWSER_PROFILE = HOME / ".local/share/lpl/browser"
+BROWSER_CHROME_CSS = Path("/usr/share/lpl/browser/userChrome.css")
+BROWSER_CMD = ["firefox-esr", "--name", BROWSER_APP_ID, "--profile", str(BROWSER_PROFILE)]
+# The overlay is a workspace of its own (OVERLAY_WORKSPACE, sway config): the window there
+# fills the space between the bars and the on-screen keyboard, and resizes with it (ADR 0017).
+# Exists while the browser is starting: the nav bar shows ⊕ as busy (bars.py).
+BROWSER_STARTING = RUN_DIR / "lpl-browser-starting"
+
+
+def browser_node():
+    """The browser's sway container (dict, plus the name of its "workspace"), or None."""
+    return next((n for n in sway_nodes() if n.get("app_id") == BROWSER_APP_ID), None)
+
+
+def browser_swaymsg(command):
+    run(["swaymsg", f'[app_id="{BROWSER_APP_ID}"] {command}'], capture=True)
+
+
+def browser_launch(*urls):
+    """Start the browser, or hand URLs to the running one (it opens them as tabs)."""
+    # which verb started it, from where: a closed browser came back by itself on the
+    # phone (2026-12-02), cause not found
+    try:
+        with open(f"/proc/{os.getppid()}/cmdline", "rb") as f:
+            parent = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+    except OSError:
+        parent = "?"
+    with open(HOME / ".cache/lpl-browser.log", "a") as log:
+        log.write(f"{time.strftime('%F %T')} phonectl {' '.join(sys.argv[1:3])}: starting "
+                  f"the browser (parent: {parent[:120]})\n")
+    css = BROWSER_PROFILE / "chrome/userChrome.css"
+    if not css.exists() and not css.is_symlink():   # a user's own file wins
+        css.parent.mkdir(parents=True, exist_ok=True)
+        css.symlink_to(BROWSER_CHROME_CSS)
+    # No crash reporter: its window would pop up on the phone (it did, after a session
+    # restart crashed the open browser: same display name, 2026-11-28).
+    subprocess.Popen(BROWSER_CMD + list(urls), start_new_session=True,
+                     env=session_env() | {"MOZ_CRASHREPORTER_DISABLE": "1"},
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def browser_wait(urls, timeout=60):
+    """Wait for the browser's window and return (window, whether we started the browser).
+    Starts it when no browser process is there, also when one without a window goes away
+    meanwhile: the browser of an ended session is still exiting when the new session
+    preloads it (2026-11-28)."""
+    launched = False
+    for _ in range(int(timeout / 0.25)):
+        node = browser_node()
+        if node:
+            return node, launched
+        if not launched and not pids("firefox-esr"):
+            browser_launch(*urls)
+            launched = True
+        time.sleep(0.25)
+    die("browser window did not appear")
+
+
+def browser_start(*urls):
+    """Start the browser, or wait for one that is starting, and return its window. One
+    start at a time (a tap on ⊕ during the preload waits for it); BROWSER_STARTING exists
+    meanwhile."""
+    launched = False
+    with open(RUN_DIR / "lpl-browser-start.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        node = browser_node()
+        if not node:
+            BROWSER_STARTING.touch()
+            try:
+                node, launched = browser_wait(urls)
+            finally:
+                BROWSER_STARTING.unlink(missing_ok=True)
+    if urls and not launched:                  # someone else's browser: hand it the URLs
+        browser_launch(*urls)
+    return node
+
+
+def browser_show():
+    """Make the browser visible, wherever it is (overlay or tiled window)."""
+    browser_swaymsg("focus")               # switches to its workspace
+
+
+def browser_status():
+    """running: a browser process exists; mode: overlay | window | None (no window yet);
+    visible: shown on screen now; starting: launched, no window yet; pid: the browser's
+    main process."""
+    node = browser_node()
+    main = pids("firefox-esr")
+    mode = None if node is None else (
+        "overlay" if node["workspace"] == OVERLAY_WORKSPACE else "window")
+    return {"running": bool(main) or node is not None,
+            "mode": mode,
+            "visible": bool(node and node.get("visible")),
+            "starting": node is None and BROWSER_STARTING.exists(),
+            "pid": node.get("pid") if node else (min(main) if main else None)}
+
+
+def browser_closed_marker():
+    """Exists once the browser's window was closed in this sway session: closed stays
+    closed, no preload, until ⊕ (any verb that shows it) or the next session."""
+    return RUN_DIR / f"lpl-browser-closed.{os.path.basename(session_env().get('SWAYSOCK', 'none'))}"
+
+
+def browser_closed():
+    """The browser's window went away (its own close button): don't leave the user on the
+    empty overlay workspace."""
+    if browser_node() is None:
+        browser_closed_marker().touch()
+        if overlay_visible():
+            focus_terminal()
+
+
+def cmd_browser(args):
+    sub = args[0] if args else "toggle"
+    if sub == "status":
+        st = browser_status()
+        if "--json" in args:
+            print(json.dumps(st, indent=2))
+        else:
+            for key, value in st.items():
+                print(f"{key}: {value}")
+        return
+    node = browser_node()
+    if sub in ("toggle", "open", "show", "window"):
+        browser_closed_marker().unlink(missing_ok=True)       # asked for: not closed now
+    if sub == "toggle":
+        if node is None:
+            browser_start()
+            browser_show()
+        elif node["workspace"] != OVERLAY_WORKSPACE:   # window mode -> overlay, hidden
+            browser_swaymsg(f"move container to workspace {OVERLAY_WORKSPACE}")
+        elif node.get("visible"):
+            focus_terminal()
+        else:
+            browser_show()
+    elif sub == "open" and len(args) == 2:
+        if node is None:
+            browser_start(args[1])
+        else:
+            browser_launch(args[1])
+        browser_show()
+    elif sub == "show":
+        # the overlay, wherever the browser is now (the launcher; the ⊕ button toggles)
+        if node is None:
+            browser_start()
+        elif node["workspace"] != OVERLAY_WORKSPACE:
+            browser_swaymsg(f"move container to workspace {OVERLAY_WORKSPACE}")
+        browser_show()
+    elif sub == "window":
+        if node is None:
+            browser_start()
+        browser_swaymsg(f"move container to workspace {MAIN_WORKSPACE}")
+        browser_show()
+    elif sub == "preload":
+        # from the sway config: start it hidden, so that the first ⊕ is instant; not
+        # again in a session in which the user closed it
+        if device_conf().get("browser_preload") == "yes" and wait_for_start_lock():
+            if browser_closed_marker().exists():
+                print("browser preload: closed in this session, not preloaded", file=sys.stderr)
+            elif browser_node() is None:
+                browser_start()
+    else:
+        die("usage: phonectl browser toggle | show | open URL | window | preload | status [--json]")
+
+
+# ---------- notifications (mako) ----------
+# Sent over D-Bus with busctl (systemd, already installed: no notify-send/gdbus package).
+# mako shows them on the built-in screen (/etc/lpl/mako/config); a tap dismisses one.
+
+NOTIFY_USAGE = ("usage: phonectl notify [--urgency low|normal|critical] [--] TITLE [BODY]\n"
+                "       phonectl notify list [--json] | dismiss [--all | ID]")
+URGENCY = {"low": 0, "normal": 1, "critical": 2}
+
+
+def notify_send(title, body="", urgency="normal"):
+    """Show a notification; returns its id. The body is plain text (markup escaped)."""
+    r = run(["busctl", "--user", "call", "--",
+             "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+             "org.freedesktop.Notifications", "Notify", "susssasa{sv}i",
+             "phonectl", "0", "", title, html.escape(body, quote=False),
+             "0", "1", "urgency", "y", str(URGENCY[urgency]), "-1"], capture=True)
+    if r.returncode != 0:
+        die(f"notify failed: {r.stderr.strip()}")
+    return int(r.stdout.split()[1])      # reply: "u ID"
+
+
+def notify_list():
+    """Visible notifications, parsed from `makoctl list` (text only in mako 1.10):
+    'Notification ID: SUMMARY' followed by '  Key: value' lines."""
+    out = output_of(["makoctl", "list"])
+    if out is None:
+        die("makoctl list failed (is mako running?)")
+    result = []
+    for line in out.splitlines():
+        if line.startswith("Notification "):
+            nid, _, summary = line.removeprefix("Notification ").partition(": ")
+            result.append({"id": int(nid), "summary": summary})
+        elif line.startswith("  ") and result and ": " in line:
+            key, _, value = line.strip().partition(": ")
+            result[-1][key.lower().replace(" ", "_")] = value
+    return result
+
+
+def cmd_notify(args):
+    sub = args[0] if args else ""
+    if sub == "list":
+        n = notify_list()
+        if "--json" in args:
+            print(json.dumps(n, indent=2))
+        else:
+            for x in n:
+                print(f"{x['id']:>4} {x.get('urgency', ''):<8} {x['summary']}")
+        return
+    if sub == "dismiss":
+        rest = args[1:]
+        cmd = ["makoctl", "dismiss"]
+        if rest == ["--all"]:
+            cmd.append("--all")
+        elif len(rest) == 1 and rest[0].isdigit():
+            cmd += ["-n", rest[0]]
+        elif rest:
+            die(NOTIFY_USAGE)
+        if run(cmd, capture=True).returncode != 0:
+            die("makoctl dismiss failed")
+        return
+    urgency = "normal"
+    if args[:1] == ["--urgency"]:
+        if len(args) < 2 or args[1] not in URGENCY:
+            die(NOTIFY_USAGE)
+        urgency, args = args[1], args[2:]
+    if args[:1] == ["--"]:
+        args = args[1:]
+    if not 1 <= len(args) <= 2:
+        die(NOTIFY_USAGE)
+    print(notify_send(args[0], args[1] if len(args) > 1 else "", urgency))
+
+
+# ---------- displays / modes (dock-mode groundwork) ----------
+
+DISPLAY_USAGE = "usage: phonectl display list [--json] | internal | on NAME | off NAME"
+
+
+def cmd_display(args):
+    sub = args[0] if args else "list"
+    if sub == "internal":            # also used by session.sh before sway runs
+        name = internal_output(outputs())
+        if not name:
+            die("no connected display found")
+        print(name)
+        return
+    o = outputs()
+    if o is None:
+        die("sway not reachable")
+    if sub == "list":
+        if "--json" in args:
+            print(json.dumps(o, indent=2))
+        else:
+            for x in o:
+                print(f"{x['name']:<12} {'on ' if x['active'] else 'off'} {x['mode'] or '-':<10} "
+                      f"scale={x['scale'] or '-'}{'  internal' if x['internal'] else ''}")
+    elif sub in ("on", "off") and len(args) == 2:
+        name = args[1]
+        if name not in [x["name"] for x in o]:
+            die(f"unknown display '{name}' (see: phonectl display list)")
+        if sub == "off" and not any(x["active"] for x in o if x["name"] != name):
+            die(f"refusing to turn off {name}: no other display is on")
+        r = run(["swaymsg", "output", name, "enable" if sub == "on" else "disable"], capture=True)
+        if r.returncode != 0:
+            die(f"swaymsg failed: {r.stdout.strip() or r.stderr.strip()}")
+        if sub == "on" and name == internal_output(o) and pids(KBD):
+            kbd_restart()            # bring the keyboard back to the built-in screen
+    else:
+        die(DISPLAY_USAGE)
+
+
+def cmd_watch(args):
+    """Hooks for hotplug, started once from the sway config; ends with sway. Also goes
+    back to the terminal when the browser's window closes (browser_closed).
+    Displays: on-display-connect / on-display-disconnect NAME (output name). At start,
+    on-display-connect runs for each display other than the built-in one that is already
+    connected (docked before boot). `display off` keeps an output connected (no hook).
+    Keyboards: on-keyboard-connect / on-keyboard-disconnect NAME (device name) for full
+    hardware keyboards (see hw_keyboards), also at start for those already present. The
+    on-screen keyboard is hidden when the first one appears and shown when the last goes
+    (it starts hidden, kbd.sh: no signal at start, see the note there)."""
+    def names():
+        return {x["name"] for x in outputs() or []}
+
+    def hook(event, name):
+        subprocess.Popen(["phonectl", "hook", event, name])
+
+    displays, kbds = names(), hw_keyboards()
+    for name in sorted(displays - {internal_output()}):
+        hook("on-display-connect", name)
+    for name in sorted(kbds.values()):
+        hook("on-keyboard-connect", name)
+    sub = subprocess.Popen(["swaymsg", "-r", "-m", "-t", "subscribe",
+                            '["output", "input", "window"]'],
+                           env=session_env(), stdout=subprocess.PIPE, text=True)
+    for line in sub.stdout:                      # one event per line
+        if '"container"' in line:                # a window event
+            event = json.loads(line)
+            if (event["change"] == "close"
+                    and event["container"].get("app_id") == BROWSER_APP_ID):
+                browser_closed()
+            continue
+        # outputs / inputs: recompute on every event; cheap, and robust
+        now = names()
+        for name in sorted(now - displays):
+            if name == internal_output() and pids(KBD):
+                kbd_restart()        # the built-in screen is back: keyboard goes back to it
+            hook("on-display-connect", name)
+        for name in sorted(displays - now):
+            hook("on-display-disconnect", name)
+        displays = now
+        now_k = hw_keyboards()
+        for key in sorted(now_k.keys() - kbds.keys()):
+            hook("on-keyboard-connect", now_k[key])
+        for key in sorted(kbds.keys() - now_k.keys()):
+            hook("on-keyboard-disconnect", kbds[key])
+        if bool(now_k) != bool(kbds):
+            osk_signal("hide" if now_k else "show")
+        kbds = now_k
+    sys.exit(sub.wait())
+
+
+def cmd_mode(args):
+    sub = args[0] if args else ""
+    if sub == "phone":
+        return
+    if sub == "desk":
+        die("desk mode not implemented yet (future goal, see docs/adr/0005)")
+    die("usage: phonectl mode phone | desk")
+
+
+# ---------- lock screen (ADR 0012) ----------
+# /usr/share/lpl/lock.py: PIN pad on ext-session-lock, PAM auth, keypad on the built-in
+# output. If it dies, sway stays locked (fail closed): run `phonectl lock` again.
+
+LOCKER = "/usr/share/lpl/lock.py"
+
+
+def locker_pids():
+    out = output_of(["pgrep", "-f", f"^python3 {LOCKER}"])
+    return [int(p) for p in out.split()] if out else []
+
+
+def cmd_lock(args):
+    if args == ["--on-start"]:
+        return lock_on_start()
+    if args:
+        die("usage: phonectl lock [--on-start]")
+    if locker_pids():
+        quick_hide()
+        print("already locked")
+        return
+    if vnc_state() and not vnc_while_locked():
+        vnc_off()                        # before the lock: no remote view of a locked phone
+        print("vnc stopped (screen locks; device.conf vnc_while_locked=no)", file=sys.stderr)
+    cmd = ["python3", LOCKER]
+    raw = output_of(["swaymsg", "-r", "-t", "get_outputs"])
+    internal = internal_output()
+    for o in json.loads(raw) if raw else []:
+        if o.get("name") == internal and o.get("active"):
+            r = o["rect"]
+            cmd += ["--output-rect", f"{r['x']},{r['y']},{r['width']},{r['height']}"]
+    log = open(HOME / ".cache/lpl-lock.log", "a")
+    env = session_env() | {"NO_AT_BRIDGE": "1"}          # no accessibility bus here
+    p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=log, text=True,
+                         start_new_session=True)
+    ready, _, _ = select.select([p.stdout], [], [], 20)   # lock.py prints "locked"
+    line = p.stdout.readline().strip() if ready else ""
+    p.stdout.close()
+    if line != "locked":
+        die("lock failed (see ~/.cache/lpl-lock.log)")
+    quick_hide()                 # after the lock holds: also one that was just opening
+
+
+def start_lock_marker(sock):
+    """Exists once the lock at session start holds, per sway socket (file name)."""
+    return RUN_DIR / f"lpl-start-locked.{sock}"
+
+
+def wait_for_start_lock():
+    """With lock_on_start=yes, wait until the session's lock holds (ADR 0014). False if
+    the sway session ended (never locked: nothing more must start)."""
+    sway = session_env().get("SWAYSOCK", "")
+    if start_lock_wanted():
+        while os.path.exists(sway) and not start_lock_marker(os.path.basename(sway)).exists():
+            time.sleep(0.2)
+    return os.path.exists(sway)
+
+
+def lock_on_start():
+    """Lock once per sway instance at session start if device.conf has lock_on_start=yes
+    (ADR 0014). Part of sway's $term (`phonectl lock --on-start && foot ...`): the main
+    terminal starts only once the lock holds, and not at all if locking fails (fail
+    closed). The bars start only once the marker written here exists (`bar run`), so
+    nothing tappable exists before the lock holds. Serialized with a file lock, so an
+    early Super+Enter waits for the first call instead of starting a second locker. The
+    marker is per sway socket: a restarted sway (crash, new autologin) locks again.
+    The first start of a release image locks too (ADR 0022): lock.py asks for a new PIN."""
+    if not start_lock_wanted():
+        return
+    sock = os.path.basename(session_env().get("SWAYSOCK", "none"))
+    marker = start_lock_marker(sock)
+    with open(RUN_DIR / "lpl-start-lock.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        if not marker.exists():
+            cmd_lock([])                     # dies if the lock doesn't hold
+            # when the lock held, on the boot clock (the test compares process starts)
+            marker.write_text(f"{time.clock_gettime(time.CLOCK_BOOTTIME):.3f}\n")
+
+
+# ---------- first start: the admin password (release images, ADR 0022) ----------
+# The PIN pad (lock.py) sets the PIN; then the main terminal runs `phonectl setup`, which
+# asks for the admin (root) password and can't be skipped: SETUP_VERBS below.
+
+# What works while the admin password isn't set (main() refuses the rest): the session's
+# own plumbing, the screen and power, keyboard, status. Not: a shell (win, tmux), apps
+# and the launcher, the browser, the quick settings panel (show / toggle), VNC, SSH keys.
+SETUP_VERBS = {"status", "setup", "term", "kbd", "lock", "power", "suspend", "bar",
+               "brightness", "volume", "notify", "display", "screen", "screenshot",
+               "reload", "watch", "hook", "timezone", "debug", "font", "user", "wifi", "bt",
+               "firewall", "modem", "data", "battery"}
+SETUP_SUBVERBS = {"quick": {"hide", "status", "state"}, "browser": {"status"},
+                  "sms": {"watch"}}
+SETUP_USAGE = "usage: phonectl setup | setup status [--json]"
+
+
+def setup_state():
+    return {"pin_pending": FIRST_START.exists(), "admin_pending": SETUP_ADMIN.exists()}
+
+
+def setup_blocks(argv):
+    """True if the verb must wait for the first-start setup."""
+    if not SETUP_ADMIN.exists():
+        return False
+    if argv[:2] == ["power", "inhibit"]:            # runs any command
+        return True
+    if argv[0] in SETUP_VERBS:
+        return False
+    return argv[1] not in SETUP_SUBVERBS.get(argv[0], ()) if len(argv) > 1 else True
+
+
+SETUP_SIGNALS = (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP)
+
+
+def setup_admin_password():
+    """Ask twice, set it through the root helper; again until it worked."""
+    for sig in SETUP_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)       # not skippable by Ctrl-C / Ctrl-Z
+    run(["phonectl", "kbd", "show"], capture=True)
+    import textwrap
+    width = max(20, min(shutil.get_terminal_size().columns, 72) - 1)
+    print("Linux Pocket Lab: first start\n")
+    print(textwrap.fill("Choose the admin password. It is root's password: the phone asks for "
+                        "it for system changes (installing software, adding an SSH key). At "
+                        "least 8 characters, not your PIN. Keep it somewhere safe: nobody can "
+                        "reset it on the phone without it.", width) + "\n")
+    while True:
+        try:
+            pw = getpass.getpass("Admin password: ")
+            again = getpass.getpass("Again: ")
+        except EOFError:
+            print()
+            continue
+        if pw != again:
+            print("The two were not the same. Again, please.\n")
+            continue
+        if len(pw) < 8:
+            print("At least 8 characters, please.\n")
+            continue
+        r = subprocess.run(["sudo", "-n", FIRST_START_HELPER, "admin"], input=pw + "\n",
+                           capture_output=True, text=True)
+        if r.returncode in (0, 3):               # 3: done meanwhile
+            break
+        print({4: "That is your PIN: choose a different password."}.get(
+            r.returncode, r.stderr.strip() or "Setting it failed.") + "\n")
+    print("\nDone. The admin password is set.")
+    setup_timezone(width)
+    run(["phonectl", "kbd", "hide"], capture=True)
+    if device_conf().get("browser_preload") == "yes":
+        run(["swaymsg", "exec", "phonectl browser preload"], capture=True)
+
+
+def timezone_names():
+    r = run(["timedatectl", "list-timezones", "--no-pager"], capture=True)
+    return r.stdout.split() if r.returncode == 0 else []
+
+
+def timezone_match(answer, names):
+    """(name, None) for a known zone, else (None, a hint). Takes the exact name, any
+    case, or a city alone when only one zone has it ("new york")."""
+    if answer in names:
+        return answer, None
+    low = answer.lower().replace(" ", "_")
+    same = [n for n in names if n.lower() == low]
+    city = [n for n in names if n.rsplit("/", 1)[-1].lower() == low]
+    for found in (same, city):
+        if len(found) == 1:
+            return found[0], None
+    near = city or [n for n in names if low in n.lower()]
+    if near and len(near) <= 8:
+        return None, "Did you mean: " + ", ".join(near) + "?"
+    return None, "Not a time zone. Like this: America/New_York, Asia/Tokyo."
+
+
+def setup_timezone(width):
+    """First start, optional (ADR 0019 / 0022 notes): the zone by name, Enter keeps it
+    (a release image starts in UTC). Set with `phonectl timezone` (its sudo rule)."""
+    import textwrap
+    names = timezone_names()
+    if not names:
+        return
+    zone = current_timezone()
+    shown = "UTC" if zone in ("Etc/UTC", "UTC", "Etc/Universal") else zone
+    print("\n" + textwrap.fill("Time zone: a name like America/New_York, or "
+                               "just the city. Enter keeps " + shown + "; phonectl timezone "
+                               "NAME changes it later.", width))
+    while True:
+        try:
+            answer = input(f"Time zone [{shown}]: ").strip()
+        except EOFError:
+            answer = ""
+        if not answer:
+            print(f"Kept {shown}.")
+            return
+        name, hint = timezone_match(answer, names)
+        if not name:
+            print(hint)
+            continue
+        r = run(["phonectl", "timezone", name], capture=True)
+        if r.returncode == 0:
+            os.sync()                            # on the disk at once, as first-start.py does
+            time.tzset()
+            print(f"Time zone: {name} (now {time.strftime('%H:%M')}).")
+            return
+        print((r.stderr or r.stdout).strip() or "Setting it failed.")
+
+
+def cmd_setup(args):
+    if args[:1] == ["status"] and set(args[1:]) <= {"--json"}:
+        st = setup_state()
+        if "--json" in args:
+            print(json.dumps(st, indent=2))
+        else:
+            print("PIN: " + ("not set yet" if st["pin_pending"] else "set") + "\n"
+                  "admin password: " + ("not set yet" if st["admin_pending"] else "set"))
+        return
+    if args:
+        die(SETUP_USAGE)
+    terminal = os.environ.get("LPL_SETUP_TERMINAL") == "1"
+    if terminal:                                 # from the start, also while waiting
+        for sig in SETUP_SIGNALS:
+            signal.signal(sig, signal.SIG_IGN)
+    if SETUP_ADMIN.exists():
+        if FIRST_START.exists():
+            if not terminal:
+                die("set the PIN first (the lock screen asks for it)")
+            # the main terminal starts behind the PIN pad, before the PIN is set
+            print("Waiting for the PIN (lock screen)…", flush=True)
+            while FIRST_START.exists():
+                time.sleep(0.5)
+        setup_admin_password()
+    elif not terminal:
+        print("nothing to set up")
+    if terminal:                                 # the main terminal: tmux from now on
+        os.environ.pop("LPL_SETUP_TERMINAL")
+        foot_config()                            # without the setup's key binding again
+        for sig in SETUP_SIGNALS:
+            signal.signal(sig, signal.SIG_DFL)   # an ignored signal would stay so in tmux
+        os.execvp("tmux", tmux_command())
+
+
+# ---------- power button and screen off (ADR 0018) ----------
+# A short press toggles: lock + screen off <-> screen on. Before any suspend
+# lpl-sleep.service locks (sleep-hook.sh). Locked + dark on battery for suspend_delay s:
+# suspend (below, "suspend when locked").
+
+RESUMED = Path("/run/lpl-resumed")    # boot-clock seconds of the last resume
+SCREEN_CONF = HOME / ".cache/lpl-screen.conf"   # the sway config includes it (screen_conf)
+POWER_USAGE = ("usage: phonectl power button | blank | wake | status [--json]\n"
+               "       phonectl power inhibit [--why TEXT] -- COMMAND [ARG...]\n"
+               "         no suspend by itself while COMMAND runs (phonectl suspend still does)\n"
+               "       phonectl power restart | off          restart / switch off the phone")
+
+
+def internal_screen():
+    """(name, powered) of the built-in output."""
+    raw = json.loads(output_of(["swaymsg", "-r", "-t", "get_outputs"]) or "[]")
+    name = internal_output(raw)
+    for o in raw:
+        if o.get("name") == name:
+            return name, o.get("power", True)
+    die("sway not reachable" if not raw else f"built-in output '{name}' not found")
+
+
+def backlight_refresh():
+    """Write the brightness again. The OnePlus 6 panel once stayed dark after being
+    switched back on, until the brightness was written (2026-11-28)."""
+    for device in sorted(SYS_BACKLIGHT.glob("*")):
+        value = read(device / "brightness")
+        if value:
+            set_backlight(device.name, int(value))
+
+
+def screen_off_flag():
+    """Exists while we have the screen off, per sway socket: the lock screen ignores all
+    input then (lock.py)."""
+    return RUN_DIR / f"lpl-screen-off.{os.path.basename(session_env().get('SWAYSOCK', 'none'))}"
+
+
+def screen_conf(name=None):
+    """The sway config includes SCREEN_CONF last: while we have the screen off it says so,
+    so that a `sway reload` (phonectl reload, make sync) leaves it off. Empty otherwise;
+    session.sh empties it at session start."""
+    lines = ["# written by phonectl power: the built-in screen is off (empty: on)"]
+    if name:
+        lines += [f"output {name} power off", "input type:touch events disabled"]
+    SCREEN_CONF.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SCREEN_CONF.with_suffix(".tmp")
+    tmp.write_text("\n".join(lines) + "\n")
+    tmp.replace(SCREEN_CONF)
+
+
+def screen_off():
+    name, _ = internal_screen()
+    # no input while dark: in a pocket it would type PINs into the lock. Switching the
+    # touchscreen off wasn't enough on the OnePlus 6 (2026-11-28), hence the flag too.
+    screen_off_flag().touch()
+    screen_conf(name)
+    run(["swaymsg", "input", "type:touch", "events", "disabled"], capture=True)
+    run(["swaymsg", "output", name, "power", "off"], capture=True)
+
+
+def screen_on():
+    name, _ = internal_screen()
+    screen_conf()
+    run(["swaymsg", "output", name, "power", "on"], capture=True)
+    backlight_refresh()
+    run(["swaymsg", "input", "type:touch", "events", "enabled"], capture=True)
+    screen_off_flag().unlink(missing_ok=True)
+
+
+def power_blank():
+    cmd_lock([])          # dies if the lock doesn't hold: the screen then stays on
+    screen_off()
+    autosuspend_start()
+
+
+# ---------- suspend when locked (ADR 0018, amended 2026-12-02) ----------
+# Locked, screen off, on battery, nothing inhibiting: suspend after suspend_delay seconds.
+# No daemon: the screen going off (power_blank) starts `phonectl power autosuspend`, which
+# lives only while the screen is off, one per session, and looks every few seconds. After
+# a resume with the screen still off (woken by anything but Power) it counts again.
+# Inhibits are our own: a file each in INHIBIT_DIR, flock'ed while its command runs
+# (logind's inhibitors need polkit, which grants phone nothing: ADR 0023).
+
+INHIBIT_DIR = RUN_DIR / "lpl-inhibit"
+SUSPEND_DELAY = 30            # device.conf suspend_delay
+RESUME_WAIT = 60              # after asking for a suspend: no resume by then, count again
+AUTOSUSPEND_LOG = HOME / ".cache/lpl-autosuspend.log"
+CHARGER_STATUS = {"Charging", "Full", "Not charging"}     # a battery's, on external power
+
+
+def autosuspend_settings():
+    """(on, delay): device.conf suspend_when_locked (missing: yes), suspend_delay."""
+    conf = device_conf()
+    try:
+        delay = max(1, int(conf.get("suspend_delay") or SUSPEND_DELAY))
+    except ValueError:
+        delay = SUSPEND_DELAY
+    return (conf.get("suspend_when_locked") or "yes") == "yes", delay
+
+
+def on_battery():
+    """True if a battery powers the phone: one is there, and no charger or USB is.
+    A charger or USB supply that reports `online` decides; the battery's own status only
+    counts when none does. A full battery can say "Full" long after an unplug (the
+    OnePlus 6's bq27411 did for minutes, drawing 110-270 mA, 2026-12-05)."""
+    battery_found = reported = external = False
+    for d in sorted(POWER_SUPPLY.glob("*")):
+        if read(d / "type") == "Battery":
+            battery_found = True
+            external = external or read(d / "status") in CHARGER_STATUS
+        else:
+            online = read(d / "online")
+            if online == "1":
+                return False
+            reported = reported or online == "0"
+    return battery_found and (reported or not external)
+
+
+def inhibitors():
+    """The inhibits held now: [{pid, why, command, since}]. A file whose holder is gone
+    (its lock free) is removed."""
+    held = []
+    for path in sorted(INHIBIT_DIR.glob("*.json")):
+        try:
+            f = open(path)
+        except OSError:
+            continue
+        with f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:              # held
+                try:
+                    held.append(json.load(f))
+                except ValueError:
+                    held.append({"why": "?"})
+                continue
+            path.unlink(missing_ok=True)
+    return held
+
+
+def autosuspend_blocker():
+    """Why the phone mustn't suspend by itself now (the screen aside), or None."""
+    on, _ = autosuspend_settings()
+    if not on:
+        return "suspend_when_locked=no"
+    if not locker_pids():
+        return "not locked"
+    if not on_battery():
+        return "external power"
+    held = inhibitors()
+    if held:
+        return "inhibited: " + ", ".join(str(i.get("why")) for i in held)
+    return None
+
+
+def autosuspend_lock():
+    sock = os.path.basename(session_env().get("SWAYSOCK", "none"))
+    return RUN_DIR / f"lpl-autosuspend.{sock}.lock"
+
+
+def autosuspend_waiting():
+    """True while this session's waiter runs (it holds its lock)."""
+    try:
+        with open(autosuspend_lock()) as f:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+
+
+def autosuspend_start():
+    """Start the waiter in the background (the screen just went off), if it's on."""
+    if not autosuspend_settings()[0]:
+        return
+    AUTOSUSPEND_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(AUTOSUSPEND_LOG, "a") as log:
+        subprocess.Popen(["phonectl", "power", "autosuspend"], env=session_env(),
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                         start_new_session=True)
+
+
+def autosuspend_log(text):
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}", flush=True)
+
+
+def autosuspend_wait():
+    """`phonectl power autosuspend`: while the screen is off, suspend once nothing has
+    blocked it (autosuspend_blocker) for suspend_delay seconds."""
+    sway = session_env().get("SWAYSOCK", "")
+    flag = screen_off_flag()
+    lock = open(autosuspend_lock(), "w")
+    while flag.exists():
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return                               # this session has one
+        resumed = read(RESUMED)
+        since, asked = time.monotonic(), None
+        while flag.exists() and os.path.exists(sway):
+            _, delay = autosuspend_settings()
+            now = time.monotonic()
+            if read(RESUMED) != resumed:         # woken, the screen still off: again
+                resumed, since, asked = read(RESUMED), now, None
+            elif asked is not None and now - asked >= RESUME_WAIT:
+                since, asked = now, None         # asked, but it didn't suspend
+            if asked is None:
+                if autosuspend_blocker():
+                    since = now                  # the delay counts once nothing blocks
+                elif now - since >= delay:
+                    autosuspend_log(f"suspend: locked, screen off, on battery for {delay} s")
+                    r = run(["sudo", "-n", "/usr/bin/systemctl", "suspend"], capture=True)
+                    if r.returncode != 0:
+                        autosuspend_log(f"can't suspend: {r.stderr.strip() or r.returncode}")
+                        return
+                    asked = now
+            time.sleep(min(5, max(0.5, delay / 4)))
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        if not os.path.exists(sway):
+            return
+        # the screen came on; if it went off again meanwhile, that start found us busy
+
+
+# The quick settings' Sleep tile: suspend_when_locked in the user layer, so that it
+# survives reboots and a sync (which never touches /etc/lpl/device.conf on the phone).
+SLEEP_USAGE = "usage: phonectl sleep on | off | status [--json]   suspend when locked"
+SOURCE_TEXT = {"user": "the user's setting", "system": "/etc/lpl/device.conf",
+               "default": "default"}
+
+
+def setting_source(key):
+    """Where device_conf() takes KEY from: user (the user layer), system, default."""
+    if key in USER_DEVICE_KEYS and key in read_conf(USER_DIR / "device.conf"):
+        return "user"
+    return "system" if read_conf(DEVICE_CONF).get(key) else "default"
+
+
+def user_conf_set(key, value):
+    """KEY=VALUE in the user layer's device.conf; its other lines stay as they are."""
+    path = USER_DIR / "device.conf"
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except FileNotFoundError:
+        lines = []
+    except OSError as e:
+        die(f"can't read {path}: {e.strerror}")
+    out, done = [], False
+    for line in lines:
+        k, sep, _ = line.partition("=")
+        if sep and k.strip() == key:
+            if not done:                         # in its place; a second one goes
+                out.append(f"{key}={value}")
+                done = True
+            continue
+        out.append(line)
+    if not done:
+        out.append(f"{key}={value}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(".device.conf.tmp")
+    tmp.write_text("\n".join(out) + "\n")
+    tmp.replace(path)
+
+
+def sleep_status():
+    on, delay = autosuspend_settings()
+    return {"on": on, "delay": delay, "from": setting_source("suspend_when_locked")}
+
+
+def cmd_sleep(args):
+    sub = args[0] if args else "status"
+    if sub in ("on", "off") and len(args) == 1:
+        user_conf_set("suspend_when_locked", "yes" if sub == "on" else "no")
+        # dark already (over SSH): count from now; off: a waiter stops counting by itself
+        if sub == "on" and screen_off_flag().exists() and not autosuspend_waiting():
+            autosuspend_start()
+        print(f"suspend when locked: {sub}")
+    elif sub == "status" and set(args[1:]) <= {"--json"}:
+        st = sleep_status()
+        if "--json" in args:
+            print(json.dumps(st, indent=2))
+        else:
+            print(f"suspend when locked: {'on' if st['on'] else 'off'}"
+                  + (f", after {st['delay']} s dark, on battery" if st["on"] else "")
+                  + f" ({SOURCE_TEXT[st['from']]})")
+    else:
+        die(SLEEP_USAGE)
+
+
+def power_inhibit(args):
+    """`phonectl power inhibit [--why TEXT] -- COMMAND...`: COMMAND runs with an inhibit
+    held (its file locked; the command inherits the lock), exit status passed on."""
+    why = None
+    if args[:1] == ["--why"] and len(args) > 1:
+        why, args = args[1], args[2:]
+    if args[:1] != ["--"] or len(args) < 2:
+        die(POWER_USAGE)
+    cmd = args[1:]
+    INHIBIT_DIR.mkdir(mode=0o700, exist_ok=True)
+    path = INHIBIT_DIR / f"{os.getpid()}.json"
+    tmp = INHIBIT_DIR / f".{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)             # before it has its name: never seen unheld
+    os.write(fd, json.dumps({"pid": os.getpid(), "why": why or os.path.basename(cmd[0]),
+                             "command": shlex.join(cmd)[:200],
+                             "since": int(time.time())}).encode())
+    os.replace(tmp, path)
+    try:
+        p = subprocess.Popen(cmd, pass_fds=(fd,))
+    except OSError as e:
+        path.unlink(missing_ok=True)
+        die(f"can't run {cmd[0]}: {e.strerror}", 127)
+    # Ctrl+C / Ctrl+\ reach the command from the terminal; TERM and HUP are passed on
+    for sig in (signal.SIGINT, signal.SIGQUIT):
+        signal.signal(sig, signal.SIG_IGN)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda s, _f: p.send_signal(s))
+    code = p.wait()
+    path.unlink(missing_ok=True)
+    sys.exit(code if code >= 0 else 128 - code)
+
+
+def power_status():
+    on, delay = autosuspend_settings()
+    return {"screen": "on" if internal_screen()[1] else "off",
+            "locked": bool(locker_pids()),
+            "on_battery": on_battery(),
+            "suspend_when_locked": on, "suspend_delay": delay,
+            "suspend_when_locked_from": setting_source("suspend_when_locked"),
+            "autosuspend_waiting": autosuspend_waiting(),
+            "inhibitors": inhibitors()}
+
+
+def just_resumed():
+    try:
+        resumed = float(read(RESUMED) or "")
+    except ValueError:
+        return False
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - resumed < 2
+
+
+SYS_IRQ = Path(os.environ.get("LPL_SYS_IRQ", "/sys"))     # tests: power/, kernel/irq/
+
+
+def woken_by_power_key():
+    """True if the Power key's interrupt woke the phone from the last suspend: the IRQ in
+    /sys/power/pm_wakeup_irq (none: unreadable) has an action named in device.conf
+    power_key_irq (empty: any with "pwrkey", Qualcomm PMICs). sway may never see that
+    press: on the OnePlus 6 it often didn't (2026-12-03)."""
+    irq = read(SYS_IRQ / "power/pm_wakeup_irq") or ""
+    if not irq.isdigit():
+        return False
+    actions = (read(SYS_IRQ / f"kernel/irq/{irq}/actions") or "").split(",")
+    names = [n.strip() for n in (device_conf().get("power_key_irq") or "").split(",") if n.strip()]
+    return any(a in names if names else "pwrkey" in a for a in actions)
+
+
+def system_power(what, command):
+    """suspend / reboot / poweroff: logind refuses them to a user without polkit, so
+    through the sudo rules for exactly these commands (ADR 0021). A failure is also
+    shown as a notification: the panel's buttons have nowhere else to say it."""
+    r = run(["sudo", "-n", "/usr/bin/systemctl", command], capture=True)
+    if r.returncode != 0:
+        error = r.stderr.strip() or f"exit {r.returncode}"
+        run(["phonectl", "notify", "--urgency", "critical", "--", f"Can't {what}", error],
+            capture=True)
+        die(f"can't {what}: {error}")
+
+
+def cmd_suspend(args):
+    if args:
+        die("usage: phonectl suspend")
+    system_power("suspend", "suspend")      # lpl-sleep.service locks first (ADR 0018)
+
+
+def cmd_power(args):
+    sub = args[0] if args else "status"
+    if sub in ("restart", "off"):
+        if len(args) != 1:
+            die(POWER_USAGE)
+        return system_power(*(("restart", "reboot") if sub == "restart"
+                              else ("power off", "poweroff")))
+    if sub == "inhibit":
+        return power_inhibit(args[1:])
+    if sub == "status" and set(args[1:]) <= {"--json"}:
+        st = power_status()
+        if "--json" in args:
+            print(json.dumps(st, indent=2))
+            return
+        print(f"screen: {st['screen']}\nlocked: {st['locked']}")
+        print("power:  " + ("battery" if st["on_battery"] else "external (or no battery)"))
+        print("suspend when locked: " + (f"after {st['suspend_delay']} s dark, on battery"
+                                         if st["suspend_when_locked"] else "no")
+              + ((f" (waiting: {blocker})" if (blocker := autosuspend_blocker()) else " (counting)")
+                 if st["autosuspend_waiting"] else "")
+              + f" [{SOURCE_TEXT[st['suspend_when_locked_from']]}; phonectl sleep on|off]")
+        for i in st["inhibitors"]:
+            since = time.strftime("%H:%M", time.localtime(i["since"])) if "since" in i else "?"
+            print(f"inhibited by: {i.get('why')} (pid {i.get('pid')}, since {since})")
+        return
+    if sub == "autosuspend" and len(args) == 1:      # started by power_blank / resumed
+        return autosuspend_wait()
+    if sub not in ("button", "blank", "wake", "resumed") or len(args) != 1:
+        die(POWER_USAGE)
+    with open(RUN_DIR / "lpl-power.lock", "w") as f:      # one press at a time
+        fcntl.flock(f, fcntl.LOCK_EX)
+        if sub == "wake":
+            screen_on()
+        elif sub == "resumed":                   # sleep-hook.sh, after a resume
+            if not screen_off_flag().exists() or woken_by_power_key():
+                screen_on()          # Power's release then finds it on: just_resumed
+            else:
+                autosuspend_start()  # dark, woken by other than Power: it sleeps again
+        elif sub == "blank":
+            power_blank()
+        elif not internal_screen()[1]:
+            screen_on()
+        elif not just_resumed():     # else: the press that woke the phone from suspend
+            power_blank()
+
+
+# ---------- quick settings panel (quick.py, docs/specs/quick-settings.md) ----------
+# Opened by a tap on the status bar; every control in it is one of the verbs above. The
+# panel lives in the bars process (bars.py), which is asked over a socket.
+
+QUICK_SOCKET = RUN_DIR / "lpl-quick.sock"          # quick.py SOCKET
+QUICK_TILES = "wifi,bt,data,sleep,kbd"   # device.conf quick_tiles; without its hardware: hidden
+QUICK_USAGE = "usage: phonectl quick show | hide | toggle | status [--json] | state"
+
+
+def quick_tiles():
+    value = device_conf().get("quick_tiles") or QUICK_TILES
+    return [t.strip() for t in value.split(",") if t.strip()]
+
+
+def quick_state():
+    """What the panel shows."""
+    tiles = quick_tiles()
+    data = data_status() if "data" in tiles else None
+    return {"tiles": tiles, "battery": battery(), "wifi": wifi_status(),
+            "bt": bt_status() if "bt" in tiles else None,
+            "data": data and data | {"available": data["modem"]},      # no modem: no tile
+            "sleep": sleep_status() | {"available": True} if "sleep" in tiles else None,
+            "brightness": brightness_status(), "volume": volume_status()}
+
+
+def quick_ask(command, timeout=5):
+    """The bars' answer to show / hide / status ("open", "closed", "error: ..."), or None
+    if there are no bars to ask."""
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(timeout)
+            s.connect(str(QUICK_SOCKET))
+            s.sendall(command.encode())
+            return s.recv(1024).decode() or None
+    except OSError:
+        return None
+
+
+@contextlib.contextmanager
+def quick_lock():
+    """One show / hide at a time."""
+    with open(RUN_DIR / "lpl-quick.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def quick_open():
+    """Have the bars open the panel (call under quick_lock)."""
+    if locker_pids() or start_lock_pending():
+        die("the screen is locked: no quick settings over the lock screen")
+    reply = wait_for(lambda: quick_ask("show"), bool, 3)      # the bars may be restarting
+    if reply != "open":
+        die(f"the panel did not open: {reply or 'the bars are not running (phonectl bar restart)'}")
+
+
+def quick_hide():
+    """Close the panel if it is open. Never fails: the lock calls this."""
+    with quick_lock():
+        quick_ask("hide", 2)
+
+
+def cmd_quick(args):
+    sub = args[0] if args else "status"
+    if sub == "status" and set(args[1:]) <= {"--json"}:
+        st = {"visible": quick_ask("status") == "open", "tiles": quick_tiles()}
+        if "--json" in args:
+            print(json.dumps(st, indent=2))
+        else:
+            print(f"quick settings: {'open' if st['visible'] else 'closed'}")
+    elif sub == "state" and set(args[1:]) <= {"--json"}:
+        print(json.dumps(quick_state()))
+    elif sub in ("show", "hide", "toggle") and len(args) == 1:
+        with quick_lock():
+            if sub == "hide" or (sub == "toggle" and quick_ask("status") == "open"):
+                quick_ask("hide")
+            else:
+                quick_open()
+    else:
+        die(QUICK_USAGE)
+
+
+# ---------- status bar and nav bar (bars.py, ADR 0017) ----------
+
+BARS = "/usr/share/lpl/bars.py"
+BAR_USAGE = "usage: phonectl bar status [--json] | restart | run"
+
+
+def bar_pids():
+    out = output_of(["pgrep", "-f", f"^python3 {BARS}"])
+    return [int(p) for p in out.split()] if out else []
+
+
+def conf_int(key):
+    value = device_conf().get(key, "")
+    return int(value) if value.isdigit() else 0
+
+
+def bar_status():
+    """What the status bar shows, and whether the bars run."""
+    wifi = wifi_status()
+    return {"running": bool(bar_pids()),
+            "notch_height": conf_int("notch_height"),
+            "time": time.strftime("%H:%M"),
+            "wifi": {k: wifi.get(k) for k in ("available", "state", "ssid")},
+            "battery": battery()}
+
+
+def bar_restart():
+    for pid in bar_pids():                   # `bar run` starts it again, with fresh settings
+        os.kill(pid, signal.SIGTERM)
+
+
+def bar_run():
+    """Keep bars.py running for this sway session (started by the sway config). With
+    lock_on_start=yes it waits until the lock holds (ADR 0014): if locking fails, there
+    are no bars. Restarts it when it exits (new display, `bar restart`); gives up after
+    five quick failures."""
+    env = session_env()
+    sway = env.get("SWAYSOCK", "")
+    sock = os.path.basename(sway)
+    lock = open(RUN_DIR / f"lpl-bar.{sock}.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return                                # this session already has its bars
+    wait_for_start_lock()
+    failures = 0
+    while os.path.exists(sway) and failures < 5:
+        started = time.monotonic()
+        with open(HOME / ".cache/lpl-bars.log", "a") as log:
+            subprocess.run(["python3", BARS, "--notch-height", str(conf_int("notch_height")),
+                            "--inset", str(conf_int("statusbar_inset")),
+                            "--flash-ms", str(conf_int("nav_flash_ms") or 150)],
+                           env=env | {"NO_AT_BRIDGE": "1"}, stdout=log, stderr=log)
+        failures = failures + 1 if time.monotonic() - started < 3 else 0
+        time.sleep(1)
+    if failures >= 5:
+        die("the bars keep failing (see ~/.cache/lpl-bars.log)")
+
+
+def cmd_bar(args):
+    sub = args[0] if args else "status"
+    if sub == "status":
+        st = bar_status()
+        if "--json" in args:
+            print(json.dumps(st, indent=2))
+        else:
+            for key, value in st.items():
+                print(f"{key}: {json.dumps(value) if isinstance(value, dict) else value}")
+    elif sub == "restart":
+        bar_restart()
+    elif sub == "run":
+        bar_run()
+    else:
+        die(BAR_USAGE)
+
+
+# ---------- levels: brightness and volume ----------
+# Controls of the quick settings panel (docs/specs/quick-settings.md); percent in and out.
+
+SYS_BACKLIGHT = Path(os.environ.get("LPL_SYS_BACKLIGHT", "/sys/class/backlight"))  # tests
+BRIGHTNESS_MIN = 5        # percent; device.conf brightness_min: never a black screen
+BRIGHTNESS_USAGE = "usage: phonectl brightness [get | set N | +N | -N] [--json]   N: percent"
+
+
+def level_args(args, usage, words=()):
+    """(action, number) from the arguments of a level verb: get, set N, +N / -N (action
+    "step"), or one of words."""
+    rest = [a for a in args if a != "--json"]
+    if rest in ([], ["get"]):
+        return "get", None
+    if len(rest) == 1 and rest[0] in words:
+        return rest[0], None
+    if len(rest) == 2 and rest[0] == "set" and re.fullmatch(r"\d+", rest[1]):
+        return "set", int(rest[1])
+    if len(rest) == 1 and re.fullmatch(r"[+-]\d+", rest[0]):
+        return "step", int(rest[0])
+    die(usage)
+
+
+def print_level(st, as_json):
+    if as_json:
+        print(json.dumps(st, indent=2))
+    elif not st["available"]:
+        print(f"not available ({st['reason']})")
+    else:
+        print(f"{st['percent']}{' muted' if st.get('muted') else ''}")
+
+
+def brightness_status():
+    """The backlight (device.conf backlight=NAME, else the first one) in percent."""
+    name = device_conf().get("backlight")
+    for n in [name] if name else sorted(p.name for p in SYS_BACKLIGHT.glob("*")):
+        raw, top = read(SYS_BACKLIGHT / n / "brightness"), read(SYS_BACKLIGHT / n / "max_brightness")
+        if raw and top and int(top) > 0:
+            return {"available": True, "device": n,
+                    "percent": round(int(raw) * 100 / int(top)),
+                    "min": min(max(conf_int("brightness_min") or BRIGHTNESS_MIN, 1), 100),
+                    "raw": int(raw), "max": int(top)}
+    return {"available": False, "reason": f"no backlight '{name}'" if name else "no backlight"}
+
+
+def set_backlight(name, raw):
+    """Write a backlight's raw value through logind: the sysfs file is root's and phone
+    isn't in the video group (ADR 0020). Needs the user's graphical session. Returns an
+    error text, or None."""
+    session = (output_of(["loginctl", "show-user", str(UID), "-p", "Display", "--value"])
+               or "").strip()
+    reply = session and output_of(["busctl", "call", "org.freedesktop.login1",
+                                   "/org/freedesktop/login1",
+                                   "org.freedesktop.login1.Manager", "GetSession", "s", session])
+    if not reply:
+        return "no graphical session"
+    r = run(["busctl", "call", "org.freedesktop.login1", reply.split()[1].strip('"'),
+             "org.freedesktop.login1.Session", "SetBrightness", "ssu", "backlight",
+             name, str(raw)], capture=True)
+    return None if r.returncode == 0 else r.stderr.strip()
+
+
+def cmd_brightness(args):
+    action, number = level_args(args, BRIGHTNESS_USAGE)
+    st = brightness_status()
+    if action != "get":
+        if not st["available"]:
+            die(f"brightness not available ({st['reason']})")
+        percent = number if action == "set" else st["percent"] + number
+        percent = min(max(percent, st["min"]), 100)
+        raw = max(1, round(percent * st["max"] / 100))
+        if action == "step" and number and raw == st["raw"]:      # a panel with few levels
+            raw = min(max(raw + (1 if number > 0 else -1), 1), st["max"])
+        error = set_backlight(st["device"], raw)
+        if error:
+            die(f"can't set the brightness: {error}")
+        st = brightness_status()
+    print_level(st, "--json" in args)
+
+
+# The default output of PipeWire (ADR 0026), through wpctl: what is playing goes there,
+# the speaker or the headphones when they are plugged in. Its volume is PipeWire's (cubic,
+# as mixers show it): 100 % is the output's full level, never more. Each output keeps its
+# own level (WirePlumber remembers it), so the headphones come back as they were left.
+# The hardware gain under it stays fixed (OnePlus 6: its device overlay's udev rule).
+VOLUME_SINK = "@DEFAULT_AUDIO_SINK@"
+VOLUME_USAGE = ("usage: phonectl volume [get | set N | +N | -N | mute | unmute] [--json]"
+                "   N: percent")
+
+
+def wpctl(*args):
+    """stdout of wpctl, or None (no PipeWire, no such node)."""
+    try:
+        r = subprocess.run(["wpctl", *args], env=session_env(), capture_output=True,
+                           text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def volume_status():
+    """The default output: percent, muted, its name; available false (with a reason)
+    without PipeWire or with only its stand-in (no sound card)."""
+    info = wpctl("inspect", VOLUME_SINK)
+    if info is None:
+        return {"available": False, "reason": "no sound server (PipeWire not running)"}
+    props = dict(re.findall(r'^\s*\*?\s*([\w.]+) = "(.*)"$', info, re.M))
+    level = wpctl("get-volume", VOLUME_SINK) or ""
+    value = re.search(r"Volume: ([\d.]+)", level)
+    if props.get("node.name") == "auto_null" or not value:
+        return {"available": False, "reason": "no sound card"}
+    return {"available": True, "percent": min(round(float(value[1]) * 100), 100),
+            "muted": "[MUTED]" in level, "mutable": True,
+            "output": props.get("node.description") or props.get("node.name"),
+            "sink": props.get("node.name")}
+
+
+def cmd_volume(args):
+    action, number = level_args(args, VOLUME_USAGE, ("mute", "unmute"))
+    with open(RUN_DIR / "lpl-volume.lock", "w") as lock:
+        if action != "get":              # one change at a time (the panel: unmute + set)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        st = volume_status()
+        if action != "get":
+            if not st["available"]:
+                die(f"volume not available ({st['reason']})")
+            if action in ("mute", "unmute"):
+                set_volume_mute(action == "mute")
+            else:
+                percent = number if action == "set" else st["percent"] + number
+                percent = min(max(percent, 0), 100)
+                set_volume(percent)
+                set_volume_mute(False)                   # a new level ends a mute
+            st = volume_status()
+    print_level(st, "--json" in args)
+
+
+def set_volume(percent):
+    if wpctl("set-volume", "--limit", "1.0", VOLUME_SINK, f"{percent / 100:.2f}") is None:
+        die("can't set the volume (wpctl set-volume)")
+
+
+def set_volume_mute(on):
+    if wpctl("set-mute", VOLUME_SINK, "1" if on else "0") is None:
+        die("can't set the mute (wpctl set-mute)")
+
+
+# ---------- screen, screenshot, reload, hooks ----------
+
+def cmd_screen(args):
+    out = output_of(["tmux", "capture-pane", "-p", "-t", SESSION])
+    if out is None:
+        die(f"tmux session '{SESSION}' not running")
+    sys.stdout.write(out)
+
+
+def cmd_screenshot(args):
+    target = args[0] if args else "-"
+    if target == "-":
+        r = subprocess.run(["grim", "-"], env=session_env(), stdout=sys.stdout.buffer)
+    else:
+        r = run(["grim", target])
+    if r.returncode != 0:
+        die("screenshot failed (is sway running?)")
+
+
+def cmd_reload(args):
+    if not SCREEN_CONF.exists():      # sway's include needs it (a session older than it)
+        screen_conf(None if internal_screen()[1] else internal_output())
+    run(["swaymsg", "reload"], capture=True)
+    run(["tmux", "source-file", "/etc/tmux.conf"], capture=True)
+    bar_restart()
+
+
+def current_timezone():
+    """The zone /etc/localtime points to, e.g. "Europe/Paris"."""
+    try:
+        return os.readlink("/etc/localtime").split("zoneinfo/", 1)[1]
+    except (OSError, IndexError):
+        return "Etc/UTC"
+
+
+def cmd_timezone(args):
+    """Show or set the time zone (the image starts with the build machine's, ADR 0019).
+    Setting goes through sudo; the bars, terminal and lock screen follow at once."""
+    names = [a for a in args if a != "--json"]
+    if len(names) > 1 or (names and not re.fullmatch(r"[A-Za-z0-9_+/][A-Za-z0-9_+/-]*", names[0])):
+        die("usage: phonectl timezone [--json] | NAME   (names: timedatectl list-timezones)")
+    if names:
+        r = run(["sudo", "-n", "timedatectl", "set-timezone", names[0]], capture=True)
+        if r.returncode != 0:
+            die(f"can't set the time zone: {r.stderr.strip()}")
+        run(["tmux", "refresh-client", "-S"], capture=True)
+    time.tzset()
+    if "--json" in args:
+        print(json.dumps({"timezone": current_timezone(), "time": time.strftime("%H:%M %Z")}))
+    else:
+        print(current_timezone())
+
+
+def cmd_hook(args):
+    if not args:
+        die("usage: phonectl hook EVENT [ARGS...]")
+    event, rest = args[0], args[1:]
+    for d in HOOK_DIRS:
+        for f in sorted((d / f"{event}.d").glob("*")):
+            if f.is_file() and os.access(f, os.X_OK):
+                subprocess.run([str(f), *rest], env=session_env())
+
+
+# ---------- radio switches (rfkill) ----------
+# Wi-Fi and Bluetooth off / on. phone may write /dev/rfkill (logind gives it to the
+# user of the active session), and systemd-rfkill keeps the state across reboots.
+
+RFKILL_DEV = os.environ.get("LPL_RFKILL_DEV", "/dev/rfkill")                   # tests
+SYS_RFKILL = Path(os.environ.get("LPL_SYS_RFKILL", "/sys/class/rfkill"))
+RFKILL_TYPES = {"wlan": 1, "bluetooth": 2}       # linux/rfkill.h
+RFKILL_CHANGE_ALL = 3
+
+
+def rfkill_state(kind):
+    """{"soft": bool, "hard": bool} over all switches of a type, or None without one."""
+    found = [d for d in SYS_RFKILL.glob("rfkill*") if read(d / "type") == kind]
+    if not found:
+        return None
+    return {key: any(read(d / key) == "1" for d in found) for key in ("soft", "hard")}
+
+
+def rfkill_set(kind, blocked):
+    event = struct.pack("=IBBBB", 0, RFKILL_TYPES[kind], RFKILL_CHANGE_ALL, blocked, 0)
+    try:
+        fd = os.open(RFKILL_DEV, os.O_WRONLY)
+        try:
+            os.write(fd, event)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        die(f"can't write {RFKILL_DEV}: {e.strerror} (only the user of the phone's session may)")
+
+
+def wait_for(state, wanted, seconds=5):
+    """Call state() until wanted(its result) or the time is up; returns the last result."""
+    for _ in range(int(seconds / 0.25)):
+        now = state()
+        if wanted(now):
+            return now
+        time.sleep(0.25)
+    return state()
+
+
+# ---------- Wi-Fi (iwd) ----------
+
+WIFI_USAGE = ("usage: phonectl wifi status [--json] | on | off | list [--scan] [--json] | connect SSID\n"
+              "  off: the radio off, also after a reboot, until `on` (over Wi-Fi this ends SSH)\n"
+              "  connect: open and known networks directly; for a new protected network the\n"
+              "  passphrase is asked for (terminal) or read from stdin (first line) and handed\n"
+              "  to iwd over D-Bus (no root; iwd saves it once connected) - never on a command line")
+IWD = "net.connman.iwd"
+IWD_DIR = "/var/lib/iwd"
+SSID_PLAIN = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_ ")
+
+
+def dbus_call(service, path, iface, method, sig="", *args, timeout=None):
+    """busctl call on a system service: (decoded "data" list or None, error text)."""
+    cmd = ["busctl", "--system", "--json=short", "call", service, path, iface, method]
+    if timeout:
+        cmd.insert(1, f"--timeout={timeout}")
+    if sig:
+        cmd += [sig, *map(str, args)]
+    try:
+        r = run(cmd, capture=True)
+    except FileNotFoundError:
+        return None, "busctl missing"
+    if r.returncode != 0:
+        return None, r.stderr.strip()
+    return (json.loads(r.stdout)["data"] if r.stdout.strip() else []), ""
+
+
+def dbus_objects(service):
+    """{path: {interface: {property: value}}} of a service, None if it doesn't answer."""
+    data, _ = dbus_call(service, "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")
+    if data is None:
+        return None
+    return {path: {iface: {k: v["data"] for k, v in props.items()} for iface, props in ifaces.items()}
+            for path, ifaces in data[0].items()}
+
+
+def iwd_call(path, iface, method, sig="", *args, timeout=None):
+    return dbus_call(IWD, path, iface, method, sig, *args, timeout=timeout)
+
+
+def iwd_objects():
+    return dbus_objects(IWD)
+
+
+def wifi_station(objs):
+    """(path, device name) of the first Wi-Fi station, or (None, None)."""
+    for path, ifaces in sorted(objs.items()):
+        if "net.connman.iwd.Station" in ifaces:
+            return path, ifaces.get("net.connman.iwd.Device", {}).get("Name")
+    return None, None
+
+
+def wifi_off_device(objs):
+    """(path, name) of a Wi-Fi device that is powered down (it has no station then)."""
+    for path, ifaces in sorted(objs.items()):
+        dev = ifaces.get("net.connman.iwd.Device")
+        if dev and dev.get("Powered") is False:
+            return path, dev.get("Name")
+    return None, None
+
+
+def wifi_station_or_die():
+    objs = iwd_objects()
+    if objs is None:
+        die("Wi-Fi not available (iwd not running)")
+    path, dev = wifi_station(objs)
+    if not path:
+        die("Wi-Fi is off (phonectl wifi on)" if wifi_off_device(objs)[0]
+            else "no Wi-Fi device in station mode")
+    return objs, path, dev
+
+
+def wifi_status():
+    objs = iwd_objects()
+    if objs is None:
+        return {"available": False, "reason": "iwd not running"}
+    path, dev = wifi_station(objs)
+    if not path:
+        off, name = wifi_off_device(objs)
+        if off:
+            return {"available": True, "device": name, "powered": False, "state": "off",
+                    "scanning": False, "ssid": None, "addresses": []}
+        return {"available": False, "reason": "no Wi-Fi device in station mode"}
+    st = objs[path]["net.connman.iwd.Station"]
+    net = objs.get(st.get("ConnectedNetwork", ""), {}).get("net.connman.iwd.Network", {})
+    addrs = (network() or {}).get(dev, [])
+    return {"available": True, "device": dev,
+            "powered": objs[path].get("net.connman.iwd.Device", {}).get("Powered"),
+            "state": st.get("State"), "scanning": st.get("Scanning"),
+            "ssid": net.get("Name"), "addresses": addrs}
+
+
+def wifi_power(on):
+    """Switch the radio (rfkill); iwd follows and reconnects known networks by itself."""
+    if not wifi_status()["available"]:
+        die("Wi-Fi not available")
+    rfkill_set("wlan", not on)
+    st = wait_for(wifi_status, lambda s: s.get("powered") is on, 3)
+    if on and not st.get("powered"):
+        if (rfkill_state("wlan") or {}).get("hard"):
+            die("Wi-Fi is blocked by a hardware switch")
+        path = wifi_off_device(iwd_objects() or {})[0]   # switched off in iwd itself
+        if path:
+            run(["busctl", "--system", "set-property", IWD, path, "net.connman.iwd.Device",
+                 "Powered", "b", "true"], capture=True)
+        st = wait_for(wifi_status, lambda s: s.get("powered") is True)
+    if st.get("powered") is not on:
+        die(f"Wi-Fi did not switch {'on' if on else 'off'}")
+
+
+def wifi_scan(path):
+    """Scan on the station and wait (up to 15 s) until it's done; fresh objects."""
+    iwd_call(path, "net.connman.iwd.Station", "Scan")      # "busy" while scanning: fine
+    for _ in range(30):
+        time.sleep(0.5)
+        objs = iwd_objects() or {}
+        if not objs.get(path, {}).get("net.connman.iwd.Station", {}).get("Scanning"):
+            break
+    return iwd_objects() or {}
+
+
+def wifi_list(scan):
+    objs, path, _ = wifi_station_or_die()
+    if scan:
+        objs = wifi_scan(path)
+    ordered, _ = iwd_call(path, "net.connman.iwd.Station", "GetOrderedNetworks")
+    result = []
+    for npath, signal in (ordered or [[]])[0]:
+        n = objs.get(npath, {}).get("net.connman.iwd.Network", {})
+        result.append({"ssid": n.get("Name"), "security": n.get("Type"),
+                       "signal_dbm": signal / 100, "connected": bool(n.get("Connected")),
+                       "known": "KnownNetwork" in n})
+    return result
+
+
+def iwd_psk_path(ssid):
+    """iwd.network(5) NAMING: the SSID as is if it has only ASCII letters, digits, space,
+    '-' and '_'; otherwise '=' + lower-case hex of its bytes."""
+    name = ssid if all(c in SSID_PLAIN for c in ssid) else "=" + ssid.encode().hex()
+    return f"{IWD_DIR}/{name}.psk"
+
+
+def wifi_network(objs, station, ssid):
+    """(path, props) of the network named ssid seen by the station, else (None, None)."""
+    for path, ifaces in objs.items():
+        n = ifaces.get("net.connman.iwd.Network")
+        if n and n.get("Name") == ssid and n.get("Device") == station:
+            return path, n
+    return None, None
+
+
+IWD_AGENT_XML = """<node><interface name="net.connman.iwd.Agent">
+  <method name="Release"/>
+  <method name="RequestPassphrase"><arg type="o" direction="in"/><arg type="s" direction="out"/></method>
+  <method name="RequestPrivateKeyPassphrase"><arg type="o" direction="in"/><arg type="s" direction="out"/></method>
+  <method name="RequestUserNameAndPassword"><arg type="o" direction="in"/><arg type="s" direction="out"/><arg type="s" direction="out"/></method>
+  <method name="RequestUserPassword"><arg type="o" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
+  <method name="Cancel"><arg type="s" direction="in"/></method>
+</interface></node>"""
+
+
+def iwd_connect_agent(npath, passphrase):
+    """Network.Connect with an iwd agent of our own (ADR 0022): iwd asks it for the
+    passphrase, it answers only iwd and only for this network. No root and no file of
+    ours: iwd saves the network itself once connected. "" on success, else the error.
+    Gio from python3-gi (in every image, the lock screen uses it)."""
+    import gi                                  # noqa: F401 (only here: phonectl is stdlib)
+    from gi.repository import Gio, GLib
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+    iwd_owner = bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                              "org.freedesktop.DBus", "GetNameOwner", GLib.Variant("(s)", (IWD,)),
+                              None, 0, -1, None).unpack()[0]
+    agent = f"/lpl/wifi_agent_{os.getpid()}"
+    info = Gio.DBusNodeInfo.new_for_xml(IWD_AGENT_XML).interfaces[0]
+
+    def on_call(_conn, sender, _path, _iface, method, params, inv):
+        if method == "RequestPassphrase" and sender == iwd_owner and params.unpack()[0] == npath:
+            inv.return_value(GLib.Variant("(s)", (passphrase,)))
+        elif method in ("Release", "Cancel"):
+            inv.return_value(None)
+        else:
+            inv.return_dbus_error("net.connman.iwd.Agent.Error.Canceled", "not offered")
+
+    reg = bus.register_object(agent, info, on_call, None, None)
+    manager = ("/net/connman/iwd", "net.connman.iwd.AgentManager")
+    result, loop = {}, GLib.MainLoop()
+
+    def connected(conn, res):
+        try:
+            conn.call_finish(res)
+            result["err"] = ""
+        except GLib.Error as e:
+            result["err"] = e.message
+        loop.quit()
+
+    try:
+        bus.call_sync(IWD, *manager, "RegisterAgent", GLib.Variant("(o)", (agent,)),
+                      None, 0, -1, None)
+        bus.call(IWD, npath, "net.connman.iwd.Network", "Connect", None, None, 0, 60000,
+                 None, connected)
+        loop.run()
+    except GLib.Error as e:
+        result["err"] = e.message
+    finally:
+        try:
+            bus.call_sync(IWD, *manager, "UnregisterAgent", GLib.Variant("(o)", (agent,)),
+                          None, 0, -1, None)
+        except GLib.Error:
+            pass
+        bus.unregister_object(reg)
+    return result.get("err", "no answer from iwd")
+
+
+def wifi_connect(ssid):
+    objs, station, dev = wifi_station_or_die()
+    npath, net = wifi_network(objs, station, ssid)
+    if not npath:
+        objs = wifi_scan(station)
+        npath, net = wifi_network(objs, station, ssid)
+    if not npath:
+        die(f"network '{ssid}' not in range (see: phonectl wifi list --scan)")
+    if net.get("Type") == "8021x":
+        die(f"'{ssid}' is an 802.1X (enterprise) network: set it up with a "
+            f"{iwd_psk_path(ssid)[:-4]}.8021x file (man iwd.network)")
+    if net.get("Type") == "psk" and "KnownNetwork" not in net:
+        if sys.stdin.isatty():
+            passphrase = getpass.getpass(f"Passphrase for {ssid}: ")
+        else:
+            passphrase = sys.stdin.readline().rstrip("\n")
+        if not 8 <= len(passphrase) <= 63 or not all(32 <= ord(c) <= 126 for c in passphrase):
+            die("WPA passphrase: 8-63 printable ASCII characters")
+        err = iwd_connect_agent(npath, passphrase)
+        if err:                      # iwd keeps nothing of a failed attempt
+            die(f"connecting to '{ssid}' failed: {err}")
+    else:
+        _, err = iwd_call(npath, "net.connman.iwd.Network", "Connect", timeout=60)
+        if err:
+            hint = "" if net.get("Type") != "psk" else \
+                f" (saved passphrase wrong? iwctl known-networks '{ssid}' forget, then connect again)"
+            die(f"connecting to '{ssid}' failed: {err}{hint}")
+    st = wifi_status()
+    for _ in range(40):              # iwd's DHCP (EnableNetworkConfiguration) takes a moment
+        if st.get("state") == "connected" and any(
+                not a.startswith("fe80:") for a in st.get("addresses") or []):
+            break
+        time.sleep(0.5)
+        st = wifi_status()
+    return st
+
+
+def cmd_wifi(args):
+    sub = args[0] if args else "status"
+    as_json = "--json" in args
+    if sub == "status" and set(args[1:]) <= {"--json"}:
+        st = wifi_status()
+        if as_json:
+            print(json.dumps(st, indent=2))
+        elif not st["available"]:
+            print(f"Wi-Fi not available ({st['reason']})")
+        else:
+            print(f"{st['device']}: {st['state']}" + (f" to {st['ssid']}" if st["ssid"] else "")
+                  + (f"  {' '.join(st['addresses'])}" if st["addresses"] else ""))
+    elif sub == "list" and set(args[1:]) <= {"--scan", "--json"}:
+        nets = wifi_list("--scan" in args)
+        if as_json:
+            print(json.dumps(nets, indent=2))
+        else:
+            for n in nets:
+                print(f"{'*' if n['connected'] else ' '} {n['signal_dbm']:>6.0f} dBm  "
+                      f"{n['security']:<6} {'known ' if n['known'] else '      '}{n['ssid']}")
+    elif sub in ("on", "off") and len(args) == 1:
+        wifi_power(sub == "on")
+        print(f"Wi-Fi {sub}")
+    elif sub == "connect" and len(args) == 2:
+        st = wifi_connect(args[1])
+        print(f"{st.get('device')}: {st.get('state')} to {st.get('ssid')}  "
+              f"{' '.join(st.get('addresses') or [])}")
+    else:
+        die(WIFI_USAGE)
+
+
+# ---------- SSH keys (ADR 0022) ----------
+# Keys for phone live in root's /etc/ssh/authorized_keys/phone (release images read only
+# that file): adding or removing one takes the admin password. The root side, which
+# checks every key itself: /usr/share/lpl/ssh-keys.py.
+
+SSH_KEYS_HELPER = "/usr/share/lpl/ssh-keys.py"
+SSH_SOURCES = {"gh": "https://github.com/{}.keys", "lp": "https://launchpad.net/~{}/+sshkeys"}
+SSH_USAGE = ("usage: phonectl ssh keys [--json] | import gh:USER|lp:USER [--yes] | remove FINGERPRINT | pair\n"
+             "  import: the public keys of a GitHub / Launchpad account (shown first)\n"
+             "  pair:   one key from a laptop over USB, for at most 10 minutes (laptop: make pair)\n"
+             "  import, remove and pair ask for the admin (root) password; not while locked")
+
+
+def ssh_helper(*args, input_text=None):
+    r = subprocess.run([SSH_KEYS_HELPER, *args], input=input_text, capture_output=True, text=True)
+    if r.returncode != 0:
+        die(r.stderr.strip().removeprefix("ssh-keys: ") or f"{SSH_KEYS_HELPER} failed")
+    return json.loads(r.stdout)
+
+
+def ssh_unlocked_or_die():
+    if locker_pids():
+        die("the screen is locked: unlock it first (SSH keys change only on an unlocked phone)")
+
+
+def ssh_import(source, yes):
+    import urllib.request
+    m = re.fullmatch(r"(gh|lp):([A-Za-z0-9][A-Za-z0-9_.-]{0,38})", source)
+    if not m:
+        die("import: gh:USER (GitHub) or lp:USER (Launchpad)")
+    template = os.environ.get("LPL_SSH_KEYS_URL") or SSH_SOURCES[m[1]]   # tests: file://...{}
+    url = template.format(m[2])
+    try:
+        with urllib.request.urlopen(url, timeout=20) as r:
+            text = r.read(65536).decode(errors="replace")
+    except OSError as e:
+        die(f"could not fetch {url}: {e}")
+    got = ssh_helper("parse", input_text=text)
+    for e in got["errors"]:
+        print(f"skipped: {e}", file=sys.stderr)
+    if not got["keys"]:
+        die(f"no usable keys at {url}")
+    print(f"Keys of {source} ({url}):")
+    for k in got["keys"]:
+        print(f"  {k['type']:<12} {k['fingerprint']}  {k['comment']}")
+    if not yes:
+        print(f"Add these {len(got['keys'])} key(s) for SSH logins as phone? [y/N] ", end="", flush=True)
+        if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+            die("nothing added")
+    lines = "".join(f"{k['line']} {k['comment']}\n" for k in got["keys"])
+    r = sudo("add SSH keys", SSH_KEYS_HELPER, "add", source, input=lines, text=True)
+    if r.returncode != 0:
+        die(f"keys not added. {SUDO_HELP}")
+
+
+def cmd_ssh(args):
+    sub = args[0] if args else ""
+    if sub == "keys" and set(args[1:]) <= {"--json"}:
+        keys = ssh_helper("list")
+        if "--json" in args:
+            print(json.dumps([{k: v for k, v in key.items() if k != "line"} for key in keys], indent=2))
+        else:
+            for k in keys:
+                print(f"{k['type']:<12} {k['fingerprint']}  {k['comment']}  ({k['file']})")
+            if not keys:
+                print("no SSH keys: nobody can log in over SSH")
+    elif sub == "import" and len(args) in (2, 3) and args[2:] in ([], ["--yes"]):
+        ssh_unlocked_or_die()
+        ssh_import(args[1], args[2:] == ["--yes"])
+    elif sub == "remove" and len(args) == 2:
+        ssh_unlocked_or_die()
+        if sudo("remove an SSH key", SSH_KEYS_HELPER, "remove", args[1]).returncode != 0:
+            die(f"not removed. {SUDO_HELP}")
+    elif sub == "pair" and len(args) == 1:
+        ssh_unlocked_or_die()
+        if not sys.stdin.isatty():
+            die("pair: run it in a terminal (it asks to confirm the key)")
+        sys.exit(sudo("SSH pairing over USB", SSH_KEYS_HELPER, "pair").returncode)
+    else:
+        die(SSH_USAGE)
+
+
+# ---------- firewall (ADR 0024) ----------
+# Inbound deny by default: /etc/nftables.conf, loaded at boot by nftables.service. The
+# helper reports it (as root from the kernel, else from the record of the last load).
+
+FIREWALL_HELPER = "/usr/share/lpl/firewall.py"
+FIREWALL_USAGE = "usage: phonectl firewall status [--json]"
+
+
+def firewall_status():
+    r = subprocess.run([FIREWALL_HELPER, "status"], capture_output=True, text=True)
+    if r.returncode != 0:
+        die(r.stderr.strip().removeprefix("firewall: ") or f"{FIREWALL_HELPER} failed")
+    return json.loads(r.stdout)
+
+
+def cmd_firewall(args):
+    if args[:1] != ["status"] or not set(args[1:]) <= {"--json"}:
+        die(FIREWALL_USAGE)
+    st = firewall_status()
+    if "--json" in args:
+        print(json.dumps(st, indent=2))
+        return
+    print("firewall: loaded, inbound deny by default (table inet lpl)" if st["loaded"]
+          else "firewall: NOT loaded: anything listening is reachable from the network")
+    if st["checksum"]:
+        print(f"checksum: {st['checksum']}")
+    print(f"at boot:  {'on' if st['enabled'] else 'OFF (nftables.service not enabled)'}")
+    if st["source"] == "record":
+        print("(as recorded at the last load; ask the kernel: sudo phonectl firewall status)")
+
+
+# ---------- mobile modem and data (ADR 0023) ----------
+# Reading the modem: D-Bus, as phone (it may only read). Changes: the root helper, one
+# sudo rule without a password. Never print or log the SIM's or the modem's numbers.
+
+MM = "org.freedesktop.ModemManager1"
+MODEM_HELPER = "/usr/share/lpl/modem.py"
+DATA_UNIT = "lpl-mobile-data.service"
+DATA_STATE = Path("/run/lpl-mobile-data.json")       # the helper's; anyone may read
+MODEM_CONF = Path("/var/lib/lpl/modem.conf")         # the helper's; anyone may read
+APN_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"          # as the helper checks it
+MODEM_USAGE = "usage: phonectl modem status [--json]"
+DATA_USAGE = ("usage: phonectl data on | off | status [--json] | roaming on|off | apn NAME\n"
+              "  mobile data: off after every boot, until `on`; `roaming` is off unless\n"
+              "  switched on; `apn` is the access point name of your mobile provider")
+# ModemManager's enums (MMModemState, ...StateFailedReason, ...Lock,
+# MMModem3gppRegistrationState, MMModemAccessTechnology bits, newest first)
+MODEM_STATES = {-1: "failed", 0: "unknown", 1: "initializing", 2: "locked", 3: "disabled",
+                4: "disabling", 5: "enabling", 6: "enabled", 7: "searching", 8: "registered",
+                9: "disconnecting", 10: "connecting", 11: "connected"}
+MODEM_FAILED = {1: "unknown", 2: "sim-missing", 3: "sim-error", 4: "unknown-capabilities",
+                5: "esim-without-profiles"}
+# Only these lock the SIM: the phone's modem reports sim-pin2 (3) while the SIM works
+# (2026-12-02); PIN2 / PUK2 guard a few SIM functions, not the SIM
+SIM_LOCKS = {2: "sim-pin", 4: "sim-puk"}
+REGISTRATION = {0: "idle", 1: "home", 2: "searching", 3: "denied", 4: "unknown", 5: "roaming",
+                6: "home-sms-only", 7: "roaming-sms-only", 8: "emergency-only",
+                9: "home-csfb-not-preferred", 10: "roaming-csfb-not-preferred",
+                11: "attached-rlos"}
+ROAMING_STATES = {5, 7, 10}
+TECHNOLOGIES = ((15, "5g"), (14, "lte"), (9, "hspa+"), (8, "hspa"), (7, "hsupa"),
+                (6, "hsdpa"), (5, "umts"), (4, "edge"), (3, "gprs"), (1, "gsm"))
+
+
+def mm_objects():
+    """ModemManager's objects as dbus_objects() gives them, or None (also if it isn't
+    running: asking never starts it). Through Gio: busctl --json can't write dictionaries
+    with number keys (UnlockRetries)."""
+    import gi                                  # noqa: F401 (only here: phonectl is stdlib)
+    from gi.repository import Gio, GLib
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+        return bus.call_sync(MM, "/org/freedesktop/ModemManager1",
+                             "org.freedesktop.DBus.ObjectManager", "GetManagedObjects",
+                             None, None, Gio.DBusCallFlags.NO_AUTO_START, 10000, None).unpack()[0]
+    except GLib.Error:
+        return None
+
+
+def modem_status():
+    objs = mm_objects()
+    if objs is None:
+        return {"available": False, "reason": "ModemManager not running"}
+    found = [ifaces for _, ifaces in sorted(objs.items()) if f"{MM}.Modem" in ifaces]
+    if not found:
+        return {"available": False, "reason": "no modem"}
+    modem = found[0][f"{MM}.Modem"]
+    gsm = found[0].get(f"{MM}.Modem.Modem3gpp", {})
+    state = modem.get("State")
+    lock = SIM_LOCKS.get(modem.get("UnlockRequired"))
+    retries = modem.get("UnlockRetries") or {}      # {lock: attempts left}
+    registration = gsm.get("RegistrationState")
+    bits = modem.get("AccessTechnologies") or 0
+    quality = modem.get("SignalQuality")
+    return {"available": True,
+            "state": MODEM_STATES.get(state, str(state)),
+            "failed_reason": MODEM_FAILED.get(modem.get("StateFailedReason")) if state == -1 else None,
+            "sim_lock": lock,
+            # attempts left for the PIN or PUK the modem asks for
+            "unlock_retries": retries.get(modem.get("UnlockRequired")) if lock else None,
+            "registration": REGISTRATION.get(registration),
+            "roaming": registration in ROAMING_STATES,
+            "operator": gsm.get("OperatorName") or None,
+            "signal": quality[0] if quality and state >= 6 else None,
+            "technology": next((name for bit, name in TECHNOLOGIES if bits & (1 << bit)), None),
+            "manufacturer": modem.get("Manufacturer") or None,
+            "model": modem.get("Model") or None}
+
+
+def cmd_modem(args):
+    if args[:1] != ["status"] or not set(args[1:]) <= {"--json"}:
+        die(MODEM_USAGE)
+    st = modem_status()
+    if "--json" in args:
+        print(json.dumps(st, indent=2))
+        return
+    if not st["available"]:
+        print(f"modem: not available ({st['reason']})")
+        return
+    print(f"modem:   {st['state']}" + (f" ({st['failed_reason']})" if st["failed_reason"] else ""))
+    if st["sim_lock"]:
+        print(f"SIM:     locked ({st['sim_lock']}, attempts left: {st['unlock_retries']})")
+    if st["registration"]:
+        print(f"network: {st['registration']}" + (f", {st['operator']}" if st["operator"] else "")
+              + (f", {st['technology']}" if st["technology"] else "")
+              + (f", signal {st['signal']}%" if st["signal"] is not None else ""))
+
+
+DATA_SWITCHED_OFF = "switched off"            # = quick.py
+
+
+def data_why(modem, conf, firewall, ended):
+    """A word or two for why data is off: what is in the way now, else how it ended, else
+    "switched off" (the user's `data off`, or never switched on)."""
+    if not modem["available"]:
+        return "no modem"
+    if modem["state"] == "failed":
+        return {"sim-missing": "no SIM", "sim-error": "SIM error",
+                "esim-without-profiles": "no eSIM"}.get(modem["failed_reason"], "modem failed")
+    if modem["state"] == "locked":
+        return "SIM locked"
+    if modem["roaming"] and conf.get("roaming") != "yes":
+        return "roaming"
+    if not firewall:
+        return "no firewall"
+    if not conf.get("apn"):
+        return "no APN"
+    if not ended:
+        return DATA_SWITCHED_OFF
+    return next((word for text, word in (("dropped", "dropped"), ("roaming", "roaming"),
+                                         ("service was stopped", "stopped"))
+                 if text in ended), "failed")
+
+
+def data_status():
+    unit = (output_of_any(["systemctl", "is-active", DATA_UNIT]) or "").strip()
+    try:
+        link = json.loads(DATA_STATE.read_text())
+    except (OSError, ValueError):
+        link = {}
+    conf = read_conf(MODEM_CONF)
+    # after a drop the service stays and connects again (modem.py reconnect)
+    reconnecting = unit == "active" and link.get("reconnecting") or None
+    on = unit == "active" and not reconnecting
+    connecting = unit == "activating" or bool(reconnecting)
+    # as recorded at the last load; the helper asks the kernel before connecting
+    firewall = firewall_status()["loaded"]
+    modem = modem_status()
+    # why it is off, if it failed or ended by itself
+    ended = None if on else link.get("error") or link.get("ended")
+    return {"on": on, "connecting": connecting, "modem": modem["available"],
+            # in short, for the quick settings tile
+            "why": None if on or connecting else data_why(modem, conf, firewall, ended),
+            "apn": conf.get("apn") or None, "roaming_allowed": conf.get("roaming") == "yes",
+            "firewall": firewall,
+            "interface": link.get("interface") if on else None,
+            "addresses": link.get("addresses", []) if on else [],
+            "dns": link.get("dns", []) if on else [],
+            "dns_default": link.get("dns_default") if on else None,
+            "reconnecting": reconnecting,          # why: the drop it is reconnecting after
+            "reconnect_tries": link.get("tries") if reconnecting else None,
+            "reconnects": link.get("reconnects", 0) if unit == "active" else None,
+            "ended": ended}
+
+
+def modem_helper(*args):
+    """Run the root helper through its sudo rule (no password); exit with its status."""
+    sys.stdout.flush()
+    r = subprocess.run(["sudo", "-n", MODEM_HELPER, *args], stderr=subprocess.PIPE, text=True)
+    if r.returncode != 0:
+        if "password is required" in r.stderr:
+            die(f"no sudo rule for {MODEM_HELPER} (/etc/sudoers.d/50-lpl)")
+        die(r.stderr.strip().removeprefix("modem: ") or f"{MODEM_HELPER} failed", r.returncode)
+
+
+def cmd_data(args):
+    match args:
+        case ["status", *rest] if set(rest) <= {"--json"}:
+            st = data_status()
+            if rest:
+                print(json.dumps(st, indent=2))
+                return
+            if st["on"]:
+                print(f"mobile data: on ({st['interface']}: {', '.join(st['addresses'])})")
+                print("DNS:         " + ("over mobile data" if st["dns_default"]
+                                         else "over the preferred link (Wi-Fi)"))
+            elif st["reconnecting"]:
+                tries = st["reconnect_tries"]
+                print(f"mobile data: reconnecting ({st['reconnecting']}; "
+                      f"{tries} {'try' if tries == 1 else 'tries'} so far)")
+            else:
+                reason = st["ended"] or st["why"]
+                print("mobile data: " + ("connecting" if st["connecting"] else "off")
+                      + (f" ({reason})" if reason and reason != DATA_SWITCHED_OFF else ""))
+            print(f"APN:         {st['apn'] or 'not set (phonectl data apn NAME)'}")
+            print(f"roaming:     {'allowed' if st['roaming_allowed'] else 'off'}")
+            if not st["firewall"]:
+                print("firewall:    NOT loaded: data can't be switched on")
+        case [("on" | "off") as value]:
+            modem_helper("data", value)
+        case ["roaming", ("on" | "off") as value]:
+            modem_helper("roaming", value)
+        case ["apn", name]:
+            if not re.fullmatch(APN_RE, name):
+                die("an APN has letters, digits, dots, hyphens (and _), at most 100")
+            modem_helper("apn", name)
+        case _:
+            die(DATA_USAGE)
+
+
+# ---------- SMS, receive only, and the SIM PIN (ADR 0023) ----------
+# The watcher reads each received message from ModemManager over D-Bus, saves it in the
+# phone user's store and has the helper delete the modem's copy (the modem keeps ordinary
+# SMS in memory only). list / read / delete work on the store. An SMS is private (login
+# codes) and untrusted: never log one, never put its sender or text in a notification,
+# never send its control characters to a terminal.
+
+SMS_USAGE = ("usage: phonectl sms list [--json] | read ID [--json] | delete ID | watch\n"
+             "  receive only; the messages saved in ~/.local/share/lpl/sms (they stay across\n"
+             "  restarts). ID: the store's number, never reused. delete: for good.\n"
+             "  watch: sway starts it; it saves each new message, then deletes the modem's copy")
+SMS_STORE = HOME / ".local/share/lpl/sms"          # 0700, one ID.json (0600) per message
+SMS_LAST = SMS_STORE / ".last-id"                  # the highest ID given, so none is reused
+SMS_FILE = re.compile(r"([0-9]{1,9})\.json")
+SIM_USAGE = ("usage: phonectl sim unlock   (asks for the SIM PIN in the terminal; one attempt,\n"
+             "                             refused when only one try is left: after three\n"
+             "                             wrong PINs the SIM wants its PUK)")
+# MMSmsState, MMSmsStorage, MMSmsPduType (deliver, CDMA deliver: received messages)
+SMS_STATES = {0: "unknown", 1: "stored", 2: "receiving", 3: "received", 4: "sending", 5: "sent"}
+SMS_STORAGES = {1: "sim", 2: "modem", 3: "sim+modem", 4: "status-report", 5: "broadcast",
+                6: "adapter"}
+SMS_INCOMING = {1, 32}
+SMS_ANNOUNCED = HOME / ".local/state/lpl/modem-notices.json"     # what `sms watch` told
+SMS_REMEMBER = 1000
+# modem states in which ModemManager has read the stored messages
+MODEM_ENABLED = ("enabled", "searching", "registered", "disconnecting", "connecting", "connected")
+
+
+def mm_call(path, iface, method, args=None):
+    """A read-only call to ModemManager (never starting it): its result, or None."""
+    from gi.repository import Gio, GLib
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+        return bus.call_sync(MM, path, iface, method, args, None,
+                             Gio.DBusCallFlags.NO_AUTO_START, 10000, None).unpack()
+    except GLib.Error:
+        return None
+
+
+def sms_paths():
+    """Paths of the stored messages, or None without a modem that handles SMS now."""
+    objs = mm_objects()
+    found = [path for path, ifaces in sorted((objs or {}).items())
+             if f"{MM}.Modem.Messaging" in ifaces]
+    replies = [mm_call(path, f"{MM}.Modem.Messaging", "List") for path in found]
+    paths = [p for reply in replies if reply for p in reply[0]]
+    return None if not any(replies) else paths
+
+
+def sms_message(path):
+    """One message, or None (gone meanwhile)."""
+    from gi.repository import GLib
+    reply = mm_call(path, "org.freedesktop.DBus.Properties", "GetAll",
+                    GLib.Variant("(s)", (f"{MM}.Sms",)))
+    if reply is None:
+        return None
+    props = reply[0]
+    return {"id": int(path.rsplit("/", 1)[1]),
+            "state": SMS_STATES.get(props.get("State"), "unknown"),
+            "incoming": props.get("PduType") in SMS_INCOMING,
+            "number": props.get("Number") or None,
+            "timestamp": props.get("Timestamp") or None,
+            "text": props.get("Text") or None,
+            "data": bytes(props.get("Data") or []).hex() or None,      # binary messages
+            "storage": SMS_STORAGES.get(props.get("Storage"), "unknown")}
+
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def store_dir():
+    """The store, made if missing: a real folder of ours, 0700."""
+    SMS_STORE.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(FileExistsError):
+        SMS_STORE.mkdir(mode=0o700)
+    if SMS_STORE.is_symlink() or not SMS_STORE.is_dir() or SMS_STORE.stat().st_uid != os.getuid():
+        raise OSError(f"{SMS_STORE} is not a folder of this user")
+    if SMS_STORE.stat().st_mode & 0o777 != 0o700:
+        SMS_STORE.chmod(0o700)
+    return SMS_STORE
+
+
+def store_ids():
+    try:
+        names = os.listdir(SMS_STORE)
+    except FileNotFoundError:
+        return []
+    return sorted(int(m[1]) for m in map(SMS_FILE.fullmatch, names) if m)
+
+
+def store_record(m):
+    """What is kept of a message read from ModemManager."""
+    record = {"time": m["timestamp"], "number": m["number"], "text": m["text"]}
+    if m["data"]:
+        record["data"] = m["data"]                  # a binary message, hex
+    return record
+
+
+def write_new(folder, name, data):
+    """A new file folder/name (0600) with data, complete or not at all; False if the
+    name is taken (never overwritten)."""
+    tmp = folder / f".new-{os.getpid()}"
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with open(fd, "wb", closefd=False) as f:
+            f.write(data)
+            f.flush()
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.link(tmp, folder / name)
+        return True
+    except FileExistsError:
+        return False
+    finally:
+        tmp.unlink(missing_ok=True)
+        fsync_dir(folder)
+
+
+def store_save(record):
+    """Save one message; its new ID. On disk (fsync) before it returns."""
+    folder = store_dir()
+    try:
+        last = int((SMS_LAST.read_text()).strip())
+    except (OSError, ValueError):
+        last = 0
+    number = max([last, *store_ids()]) + 1
+    data = (json.dumps(record, indent=1, ensure_ascii=False) + "\n").encode()
+    while not write_new(folder, f"{number}.json", data):
+        number += 1
+    tmp = folder / f".last-id.{os.getpid()}"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as f:
+        f.write(f"{number}\n")
+    os.replace(tmp, SMS_LAST)
+    return number
+
+
+def store_load(number):
+    """A saved message as {id, time, number, text[, data]}, or None (gone, or not one)."""
+    try:
+        fd = os.open(SMS_STORE / f"{number}.json", os.O_RDONLY | os.O_NOFOLLOW)
+        with open(fd, encoding="utf-8", errors="replace") as f:
+            record = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    m = {"id": number}
+    for key in ("time", "number", "text", "data"):
+        value = record.get(key)
+        if isinstance(value, str) and value:
+            m[key] = value
+        elif key != "data":
+            m[key] = None
+    return m
+
+
+def store_all():
+    return [m for m in map(store_load, store_ids()) if m]
+
+
+def store_fingerprints():
+    return {sms_fingerprint({"number": m["number"], "timestamp": m["time"], "text": m["text"],
+                             "data": m.get("data")}) for m in store_all()}
+
+
+def printable(text, lines=False):
+    """Without control and formatting characters (terminal escapes, text direction)."""
+    keep = "\n" if lines else ""
+    text = text.replace("\r\n", "\n").replace("\t", " ")
+    if not lines:
+        text = " ".join(text.split())
+    return "".join(c for c in text
+                   if c in keep or unicodedata.category(c) not in ("Cc", "Cf", "Cs"))
+
+
+def sms_summary(m):
+    if m["text"]:
+        return printable(m["text"])
+    return f"(binary message, {len(m['data']) // 2} bytes)" if m.get("data") else "(empty)"
+
+
+def sms_when(m):
+    return printable(m["time"] or "")[:16].replace("T", " ")
+
+
+def cmd_sms(args):
+    match args:
+        case ["list", *rest] if set(rest) <= {"--json"}:
+            messages = store_all()
+            if rest:
+                print(json.dumps(messages, indent=2))
+                return
+            width = max(20, shutil.get_terminal_size().columns - 5)
+            for m in messages:
+                print(f"{m['id']:>3}  {sms_when(m)}  {printable(m['number'] or '?')}")
+                text = sms_summary(m)
+                print("     " + (text if len(text) <= width else text[:width - 1] + "…"))
+            if not messages:
+                print("no messages")
+        case ["read", number, *rest] if re.fullmatch(r"[0-9]{1,9}", number) and set(rest) <= {"--json"}:
+            m = store_load(int(number))
+            if not m:
+                die(f"no SMS {number} (phonectl sms list)")
+            if rest:
+                print(json.dumps(m, indent=2))
+                return
+            print(f"from:    {printable(m['number'] or '?')}")
+            print(f"time:    {printable(m['time'] or '?')}")
+            print()
+            print(printable(m["text"], lines=True) if m["text"] else sms_summary(m))
+        case ["delete", number] if re.fullmatch(r"[0-9]{1,9}", number):
+            path = SMS_STORE / f"{int(number)}.json"
+            try:
+                path.unlink()
+                fsync_dir(SMS_STORE)
+            except FileNotFoundError:
+                die(f"no SMS {number} (phonectl sms list)")
+            except OSError as e:
+                die(f"SMS {number} not deleted: {e.strerror}")
+            print(f"SMS {int(number)} deleted")
+        case ["watch"]:
+            sms_watch()
+        case _:
+            die(SMS_USAGE)
+
+
+def sms_fingerprint(m):
+    """What makes a message the same one after a restart (its number doesn't)."""
+    key = json.dumps([m["number"], m["timestamp"], m["text"], m["data"]])
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def notices_load():
+    """saved: fingerprints of the messages saved in the store, None before the first look
+    at them (a SIM notice alone writes the file too; so did the watcher before the store,
+    under "sms": that record doesn't count). announce: saved, not yet told ("stored": the
+    first run's count, "new": IDs for "New SMS" and the hook). first: the first run began
+    and hasn't finished (what it finds stays old). sim: the "SIM locked" notification."""
+    try:
+        data = json.loads(SMS_ANNOUNCED.read_text())
+        saved, announce = data.get("saved"), dict(data.get("announce", {}))
+        return {"saved": saved if isinstance(saved, list) else None,
+                "first": data.get("first") is True,
+                "announce": {"stored": int(announce.get("stored", 0)),
+                             "new": [int(n) for n in announce.get("new", [])]},
+                "sim": dict(data.get("sim", {}))}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {"saved": None, "first": False, "announce": {"stored": 0, "new": []}, "sim": {}}
+
+
+def notices_save(notices):
+    if notices["saved"] is not None:
+        notices["saved"] = notices["saved"][-SMS_REMEMBER:]
+    SMS_ANNOUNCED.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SMS_ANNOUNCED.with_suffix(".new")
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(notices, f)
+    os.replace(tmp, SMS_ANNOUNCED)
+
+
+class ModemWatch:
+    """`phonectl sms watch`: one per session, as phone. Each received message, once
+    complete, is saved in the store (SMS_STORE), then the helper deletes the modem's copy.
+    The first time ever, the messages found are old: saved, one notification "N stored
+    SMS", no hook. From then on, for each new one: the notification "New SMS" (one for
+    those found together; never a sender or text), then the on-sms hook with the store's
+    ID. For a SIM that asks for its PIN or PUK: the notification "SIM locked", once per
+    boot. It looks when ModemManager signals a change (Messaging.Added, a message
+    complete, the modem's state), and remembers across restarts what it saved and told."""
+
+    def __init__(self, glib, bus):
+        self.glib, self.bus = glib, bus
+        self.notices = notices_load()
+        self.done = set()           # paths looked at, in this ModemManager's life
+        self.pending = False
+        self.children = []
+
+    def soon(self, delay=500):
+        if not self.pending:
+            self.pending = True
+            self.glib.timeout_add(delay, self.look)
+
+    def signal(self, _bus, _sender, path, _iface, name, params):
+        if name == "PrepareForSleep":                   # logind, around a suspend
+            if params.unpack()[0]:
+                return
+            self.soon(2000)                             # resumed: what came meanwhile
+            return
+        if name == "NameOwnerChanged":                  # numbers start again
+            self.done.clear()
+        elif name == "Deleted":
+            self.done.discard(params.unpack()[0])
+        elif name == "PropertiesChanged" and "/SMS/" not in path:
+            changed = params.unpack()[1]                # not the signal quality's changes
+            if not {"State", "UnlockRequired", "Messages"} & set(changed):
+                return
+        self.soon()
+
+    def notify(self, title, body=""):
+        """phonectl notify; its ID, or None while there is no notification daemon (asking
+        the bus first: a call would start one without our settings)."""
+        from gi.repository import Gio, GLib
+        try:
+            session = Gio.bus_get_sync(Gio.BusType.SESSION)
+            owned = session.call_sync(
+                "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                "NameHasOwner", GLib.Variant("(s)", ("org.freedesktop.Notifications",)),
+                None, Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+        except GLib.Error:
+            return None
+        if not owned:
+            return None
+        r = run(["phonectl", "notify", "--", title, *([body] if body else [])], capture=True)
+        return int(r.stdout) if r.returncode == 0 and r.stdout.strip().isdigit() else None
+
+    def first_ready(self):
+        """No record of saved messages yet: may the first run start? (None: not yet, its
+        State change brings us back; False: look again soon.)"""
+        # before the modem is enabled its list is empty
+        st = modem_status()
+        if not st["available"] or st["state"] not in MODEM_ENABLED:
+            return None
+        paths = sms_paths()
+        if paths is None:
+            return None
+        return all(sms_message(path) for path in paths)     # all of them, or none yet
+
+    def delete_from_modem(self, path, number):
+        """The modem's copy, through the helper, once the message is saved. Failing is
+        not fatal: the next look tries again (the record keeps it from being saved twice)."""
+        r = subprocess.run(["sudo", "-n", MODEM_HELPER, "sms", "delete", str(number)],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        if r.returncode == 0 or "no SMS" in r.stderr:
+            self.done.add(path)
+        else:
+            why = (r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[-1]
+            print(f"sms watch: the modem's copy {number} stays (next look): {why}",
+                  file=sys.stderr, flush=True)
+
+    def look_sms(self):
+        """False if it has to look again later (e.g. no notification daemon yet)."""
+        if self.notices["saved"] is None:
+            ready = self.first_ready()
+            if not ready:
+                return ready is None
+            self.notices["saved"], self.notices["first"] = [], True
+        first = self.notices["first"]
+        saved, known, count = set(self.notices["saved"]), None, 0
+        for path in sms_paths() or []:
+            if path in self.done:
+                continue
+            m = sms_message(path)
+            # "receiving": parts of a long message are missing; its change brings us back
+            if not m or m["state"] != "received" or not m["incoming"]:
+                continue
+            key = sms_fingerprint(m)
+            if key not in saved:
+                if known is None:           # saved, then the watcher stopped before its record
+                    known = store_fingerprints()
+                if key not in known:
+                    number = store_save(store_record(m))
+                    count += 1
+                    if first:
+                        self.notices["announce"]["stored"] += 1
+                    else:
+                        self.notices["announce"]["new"].append(number)
+                saved.add(key)
+                self.notices["saved"].append(key)
+                notices_save(self.notices)
+            if m["storage"] == "unknown":
+                # in no storage (the OnePlus 6's ordinary SMS): only ModemManager holds it,
+                # until its restart, and it can't delete it ("Couldn't delete 1 parts")
+                self.done.add(path)
+            else:
+                self.delete_from_modem(path, m["id"])
+        if first:
+            self.notices["first"] = False
+            notices_save(self.notices)
+            print(f"sms watch: first run: stored SMS saved ({count})", flush=True)
+        elif count:
+            print(f"sms watch: new SMS saved ({count})", flush=True)
+        return self.announce()
+
+    def announce(self):
+        """Tell what was saved: notifications, then the hooks. False: no notification
+        daemon yet."""
+        todo = self.notices["announce"]
+        if todo["stored"]:
+            if self.notify(f"{todo['stored']} stored SMS") is None:
+                return False
+            todo["stored"] = 0
+            notices_save(self.notices)
+        if todo["new"]:
+            if self.notify("New SMS") is None:
+                return False
+            numbers, todo["new"] = todo["new"], []
+            notices_save(self.notices)
+            print(f"sms watch: new SMS announced ({len(numbers)})", flush=True)
+            for number in numbers:
+                self.children.append(subprocess.Popen(
+                    ["phonectl", "hook", "on-sms", str(number)],
+                    env=session_env(), stdin=subprocess.DEVNULL))
+        return True
+
+    def look_sim(self):
+        st = modem_status()
+        if not st["available"]:
+            return True
+        told = self.notices["sim"]
+        boot = read("/proc/sys/kernel/random/boot_id")
+        # the notification that is up from this boot (IDs start again after a reboot)
+        shown = told.get("id") if str(told.get("key", "")).startswith(f"{boot} ") else None
+
+        def dismiss():
+            if shown:
+                run(["makoctl", "dismiss", "-n", str(shown)], capture=True)
+        if st["state"] == "locked" and st["sim_lock"] in ("sim-pin", "sim-puk"):
+            key = f"{boot} {st['sim_lock']}"
+            if told.get("key") == key:
+                return True
+            body = ("In the terminal: phonectl sim unlock" if st["sim_lock"] == "sim-pin"
+                    else "It needs the PUK: put the SIM in another phone")
+            nid = self.notify("SIM locked", body)
+            if nid is None:
+                return False
+            dismiss()                       # the PIN's, once the SIM wants the PUK
+            self.notices["sim"] = {"key": key, "id": nid}
+        elif told and st["state"] in ("disabled", "enabling", *MODEM_ENABLED):
+            dismiss()
+            self.notices["sim"] = {}
+        else:
+            return True
+        notices_save(self.notices)
+        return True
+
+    def look(self):
+        self.pending = False
+        self.children = [p for p in self.children if p.poll() is None]
+        try:
+            if not all([self.look_sim(), self.look_sms()]):
+                self.soon(3000)
+        except Exception as e:                     # never the end of the watcher
+            print(f"sms watch: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            self.soon(30000)                       # e.g. a full disk: a message waits
+        return False
+
+
+def sms_watch():
+    from gi.repository import Gio, GLib
+    sway = session_env().get("SWAYSOCK", "")
+    if not os.path.exists(sway):
+        die("sms watch: no sway session (sway starts it)")
+    lock = open(RUN_DIR / f"lpl-sms-watch.{os.path.basename(sway)}.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return                                  # this session has one
+    loop = GLib.MainLoop()
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+    watch = ModemWatch(GLib, bus)
+    bus.signal_subscribe(MM, None, None, None, None, Gio.DBusSignalFlags.NONE, watch.signal)
+    bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+                         None, MM, Gio.DBusSignalFlags.NONE, watch.signal)
+    # after a resume: look again (an SMS doesn't wake the phone; ADR 0018)
+    bus.signal_subscribe("org.freedesktop.login1", "org.freedesktop.login1.Manager",
+                         "PrepareForSleep", "/org/freedesktop/login1", None,
+                         Gio.DBusSignalFlags.NONE, watch.signal)
+    # end with the session: sway closes its IPC connections when it goes
+    ipc = socket.socket(socket.AF_UNIX)
+    ipc.connect(sway)
+
+    def sway_gone(*_):
+        loop.quit()
+        return False
+    GLib.io_add_watch(ipc.fileno(), GLib.PRIORITY_DEFAULT,
+                      GLib.IOCondition.IN | GLib.IOCondition.HUP, sway_gone)
+    watch.soon(0)                               # what came while nothing watched
+    loop.run()
+
+
+def sim_unlock():
+    """Ask once, send once (through the helper's stdin: never in any arguments)."""
+    if not sys.stdin.isatty():
+        die("sim unlock: run it in a terminal (it asks for the PIN)")
+    st = modem_status()
+    if not st["available"]:
+        die(f"no modem ({st['reason']})")
+    if st["state"] == "locked" and st["sim_lock"] == "sim-puk":
+        die("the SIM asks for the PUK, which this phone doesn't enter: put it in another phone")
+    if st["state"] != "locked" or st["sim_lock"] != "sim-pin":
+        die("the SIM doesn't ask for a PIN: nothing to unlock"
+            + (f" ({st['failed_reason']})" if st["failed_reason"] else ""))
+    # as the helper checks it: never the last attempt (don't even ask for the PIN)
+    left = st["unlock_retries"]
+    if left is None:
+        die("the modem doesn't say how many tries are left: unlock it in another phone")
+    if left == 0:
+        die("no PIN attempts left")
+    if left == 1:
+        die("one try left: unlock it in another phone")
+    print(f"The SIM is locked. Attempts left: {left}")
+    try:
+        pin = getpass.getpass("SIM PIN (Enter alone: cancel): ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        pin = ""
+    if not pin:
+        die("cancelled: nothing was sent")
+    if not re.fullmatch(r"[0-9]{4,8}", pin):
+        die("a SIM PIN has 4 to 8 digits; nothing was sent")
+    sys.stdout.flush()
+    r = subprocess.run(["sudo", "-n", MODEM_HELPER, "sim", "unlock"], input=pin + "\n",
+                       capture_output=True, text=True)
+    sys.stdout.write(r.stdout)
+    if r.returncode != 0:
+        die(r.stderr.strip().removeprefix("modem: ") or f"{MODEM_HELPER} failed", r.returncode)
+
+
+def cmd_sim(args):
+    if args != ["unlock"]:
+        die(SIM_USAGE)
+    sim_unlock()
+
+
+# ---------- Bluetooth (BlueZ) ----------
+# Only the switch (docs/specs/quick-settings.md): pairing stays bluetoothctl.
+
+BLUEZ = "org.bluez"
+BT_USAGE = "usage: phonectl bt on | off | status [--json]"
+
+
+def bt_status():
+    objs = dbus_objects(BLUEZ)
+    if objs is None:
+        return {"available": False, "reason": "bluetoothd not running"}
+    adapters = [(path, ifaces["org.bluez.Adapter1"]) for path, ifaces in sorted(objs.items())
+                if "org.bluez.Adapter1" in ifaces]
+    if not adapters:
+        return {"available": False, "reason": "no Bluetooth adapter"}
+    path, adapter = adapters[0]
+    devices = [i["org.bluez.Device1"] for i in objs.values() if "org.bluez.Device1" in i]
+    return {"available": True, "adapter": os.path.basename(path), "path": path,
+            "powered": bool(adapter.get("Powered")),
+            "connected": sorted(d.get("Alias") or d.get("Address") for d in devices
+                                if d.get("Connected"))}
+
+
+def bt_power(on):
+    """Off: the radio switch (rfkill, kept across reboots). On: unblock, then make sure
+    BlueZ powers the adapter."""
+    st = bt_status()
+    if not st["available"]:
+        die(f"Bluetooth not available ({st['reason']})")
+    rfkill_set("bluetooth", not on)
+    st = wait_for(bt_status, lambda s: s.get("powered") is on, 2)
+    if on and not st.get("powered"):
+        if (rfkill_state("bluetooth") or {}).get("hard"):
+            die("Bluetooth is blocked by a hardware switch")
+        for _ in range(10):          # the adapter may be busy right after the unblock
+            run(["busctl", "--system", "set-property", BLUEZ, st["path"], "org.bluez.Adapter1",
+                 "Powered", "b", "true"], capture=True)
+            st = wait_for(bt_status, lambda s: s.get("powered") is True, 0.5)
+            if st.get("powered"):
+                break
+    if st.get("powered") is not on:
+        die(f"Bluetooth did not switch {'on' if on else 'off'}")
+
+
+def cmd_bt(args):
+    sub = args[0] if args else "status"
+    if sub == "status" and set(args[1:]) <= {"--json"}:
+        st = bt_status()
+        if "--json" in args:
+            print(json.dumps(st, indent=2))
+        elif not st["available"]:
+            print(f"Bluetooth not available ({st['reason']})")
+        else:
+            print(f"{st['adapter']}: {'on' if st['powered'] else 'off'}"
+                  + (f", connected: {', '.join(st['connected'])}" if st["connected"] else ""))
+    elif sub in ("on", "off") and len(args) == 1:
+        bt_power(sub == "on")
+        print(f"Bluetooth {sub}")
+    else:
+        die(BT_USAGE)
+
+
+# ---------- remote screen (wayvnc) ----------
+
+VNC_ADDR, VNC_PORT = "127.0.0.1", 5900
+VNC_CONFIG = "/usr/share/lpl/wayvnc.config"   # address/port, no auth: localhost only
+VNC_STATE = RUN_DIR / "lpl-vnc.json"
+VNC_CTL = RUN_DIR / "lpl-wayvncctl.sock"
+VNC_LOG = RUN_DIR / "lpl-wayvnc.log"
+VNC_USAGE = ("usage: phonectl vnc on [OUTPUT] | off | status [--json]\n"
+             f"  listens on {VNC_ADDR}:{VNC_PORT} only (default output: the built-in one);\n"
+             f"  from another machine: ssh -L {VNC_PORT}:localhost:{VNC_PORT} phone@PHONE,\n"
+             f"  then point a VNC viewer at localhost:{VNC_PORT}")
+
+
+def tcp_listeners(port):
+    """Local addresses with a listening TCP socket on port (from /proc/net/tcp{,6})."""
+    found = []
+    for path, v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+        for line in (read(path) or "").splitlines()[1:]:
+            fields = line.split()
+            addr, _, p = fields[1].partition(":")
+            if fields[3] != "0A" or int(p, 16) != port:       # 0A = LISTEN
+                continue
+            raw = bytes.fromhex(addr)
+            if v6:   # four little-endian 32-bit words
+                raw = b"".join(raw[i:i + 4][::-1] for i in range(0, 16, 4))
+                found.append(str(ipaddress.IPv6Address(raw)))
+            else:
+                found.append(".".join(str(b) for b in raw[::-1]))
+    return found
+
+
+def vnc_state():
+    """Saved state of our wayvnc if it is still running, else None."""
+    try:
+        st = json.loads(VNC_STATE.read_text())
+    except (OSError, ValueError):
+        return None
+    return st if read(f"/proc/{st.get('pid')}/comm") == "wayvnc" else None
+
+
+def vnc_status():
+    st = vnc_state()
+    clients = None
+    installed = shutil.which("wayvnc") is not None
+    if st:
+        out = output_of(["wayvncctl", "--socket", str(VNC_CTL), "--json", "client-list"])
+        try:
+            clients = len(json.loads(out)) if out else None
+        except ValueError:
+            pass
+    return {"installed": installed,
+            "running": bool(st), "pid": st and st["pid"], "output": st and st["output"],
+            "address": VNC_ADDR, "port": VNC_PORT, "listening": tcp_listeners(VNC_PORT),
+            "clients": clients}
+
+
+def vnc_off():
+    st = vnc_state()
+    if st:
+        os.kill(st["pid"], signal.SIGTERM)
+        for _ in range(20):
+            if read(f"/proc/{st['pid']}/comm") != "wayvnc":
+                break
+            time.sleep(0.1)
+    VNC_STATE.unlink(missing_ok=True)
+
+
+def vnc_while_locked():
+    """device.conf vnc_while_locked=yes keeps VNC on while the screen is locked (ADR 0015)."""
+    return device_conf().get("vnc_while_locked", "no") == "yes"
+
+
+def vnc_on(name):
+    if not shutil.which("wayvnc"):   # user images leave it out (ADR 0015)
+        die("wayvnc is not installed on this image (optional on user images, ADR 0015);\n"
+            "  install it with: sudo apt install wayvnc")
+    if locker_pids() and not vnc_while_locked():
+        die("the screen is locked: VNC stays off while locked (device.conf vnc_while_locked=no)")
+    o = outputs()
+    if o is None:
+        die("sway not reachable")
+    names = [x["name"] for x in o]
+    name = name or internal_output(o)
+    if name not in names:
+        die(f"unknown display '{name}' (see: phonectl display list)")
+    st = vnc_state()
+    if st and st["output"] == name:
+        return
+    vnc_off()                        # another output: restart on the new one
+    if tcp_listeners(VNC_PORT):
+        die(f"port {VNC_PORT} is already in use")
+    with open(VNC_LOG, "w") as log:
+        p = subprocess.Popen(["wayvnc", "--config", VNC_CONFIG, "--socket", str(VNC_CTL),
+                              "--output", name, VNC_ADDR, str(VNC_PORT)],
+                             env=session_env(), stdin=subprocess.DEVNULL, stdout=log,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    VNC_STATE.write_text(json.dumps({"pid": p.pid, "output": name}))
+    for _ in range(50):
+        if p.poll() is not None:
+            VNC_STATE.unlink(missing_ok=True)
+            die(f"wayvnc exited ({p.returncode}): {(read(VNC_LOG) or '').splitlines()[-1:]}")
+        if VNC_ADDR in tcp_listeners(VNC_PORT):
+            return
+        time.sleep(0.1)
+    vnc_off()
+    die("wayvnc did not start listening (see " + str(VNC_LOG) + ")")
+
+
+def cmd_vnc(args):
+    sub = args[0] if args else "status"
+    if sub == "on" and len(args) <= 2:
+        vnc_on(args[1] if len(args) == 2 else None)
+        st = vnc_status()
+        print(f"vnc on: {st['output']} at {VNC_ADDR}:{VNC_PORT} "
+              f"(ssh -L {VNC_PORT}:localhost:{VNC_PORT} {os.environ.get('USER', 'phone')}@PHONE)")
+    elif sub == "off" and len(args) == 1:
+        vnc_off()
+    elif sub == "status" and set(args[1:]) <= {"--json"}:
+        st = vnc_status()
+        if "--json" in args:
+            print(json.dumps(st, indent=2))
+        else:
+            print(f"vnc: {'on, ' + st['output'] if st['running'] else 'off'}"
+                  + ("" if st["installed"] else " (wayvnc not installed: sudo apt install wayvnc)")
+                  + (f", {VNC_ADDR}:{VNC_PORT}, clients: {st['clients']}" if st["running"] else ""))
+    else:
+        die(VNC_USAGE)
+
+
+# ---------- user layer (ADR 0020) ----------
+# Everything personal lives in ~/.config/lpl/ (a git repository) and ~/.local/bin/.
+# export / import carry it, plus the list of extra packages, across a reflash.
+
+USER_USAGE = ("usage: phonectl user init | export [FILE] | import FILE\n"
+              "  export: one archive (default ~/lpl-user-TIME.tar.gz) of ~/.config/lpl, its git\n"
+              "  history, ~/.local/bin and the list of extra packages; secrets and the\n"
+              "  received SMS (~/.local/share/lpl/sms) are left out.\n"
+              "  import: restore it (the layer it replaces is kept in ~/.local/state/lpl),\n"
+              "  install the packages (root's password, network), reload")
+IMAGE_PACKAGES = Path("/usr/share/lpl/image-packages.txt")      # written by the recipes
+GENERATED = ("output.conf", "navbar.conf")    # per session / left over: not the user's
+SESSION_FILES = "/usr/share/lpl/session-files.sh"
+ARCHIVE_FORMAT = 1
+# Names (any part of a path) and contents that look like secrets: kept out of git
+# (names) and out of the archive (both). A filter, not a guarantee.
+SECRET_NAMES = ("*.psk", "*.8021x", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_dsa*",
+                "id_ecdsa*", "id_ed25519*", "*credential*", "*token*", "*secret*",
+                "*password*", ".env", "*.env", ".netrc", ".git-credentials", "hosts.yml",
+                ".claude", ".claude.json", ".ssh", ".gnupg")
+SECRET_TEXT = re.compile(
+    rb"sk-ant-[A-Za-z0-9_-]{20}|\bsk-[A-Za-z0-9]{40}|github_pat_[A-Za-z0-9_]{20}"
+    rb"|\bgh[pousr]_[A-Za-z0-9]{30}|\bAKIA[0-9A-Z]{16}\b|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    rb"|^(Passphrase|PreSharedKey)=", re.M)
+PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9+.-]*[a-z0-9+](:[a-z0-9-]+)?")   # no "name-"
+
+
+def secret_name(path):
+    return any(fnmatch.fnmatchcase(part.lower(), pattern)
+               for part in Path(path).parts for pattern in SECRET_NAMES)
+
+
+def git(*args, stdin=None):
+    """git in the user layer; the CompletedProcess (bytes), or None without git."""
+    try:
+        return subprocess.run(["git", "-C", str(USER_DIR), *args], input=stdin,
+                              capture_output=True)
+    except FileNotFoundError:
+        return None
+
+
+def git_or_die(*args):
+    r = git(*args)
+    if r is None or r.returncode != 0:
+        die(f"git {args[0]} failed in {USER_DIR}: "
+            + (r.stderr.decode(errors="replace").strip() if r else "git is not installed"))
+    return r.stdout
+
+
+def user_init(first_commit="user layer: first start"):
+    """Create what is missing: the layer's folders and git repository (with a first
+    commit), and the agents' entry files in the home. Never overwrites anything. Run by
+    session.sh at every session start."""
+    (USER_DIR / "sway.d").mkdir(parents=True, exist_ok=True)
+    USER_BIN.mkdir(parents=True, exist_ok=True)
+    entry, claude = HOME / "AGENTS.md", HOME / "CLAUDE.md"
+    skel = Path("/etc/skel/AGENTS.md")
+    if skel.is_file() and not (entry.exists() or entry.is_symlink()):
+        shutil.copyfile(skel, entry)
+    if entry.exists() and not (claude.exists() or claude.is_symlink()):
+        claude.symlink_to("AGENTS.md")
+    if not shutil.which("git"):
+        die("git is not installed: the user layer has no history (sudo apt install git)")
+    ignore = USER_DIR / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text("# Made by `phonectl user init`; extend as you like.\n"
+                          "# Generated at session start:\n" + "".join(f"/{n}\n" for n in GENERATED)
+                          + "# Secrets never go into git (ADR 0020):\n"
+                          + "".join(f"{p}\n" for p in SECRET_NAMES))
+    if not (USER_DIR / ".git").exists():
+        git_or_die("init", "-q", "-b", "main")
+    for key, value in (("user.name", "phone"), ("user.email", "phone@lpl.invalid")):
+        if git("config", "--get", key).returncode != 0:      # a global identity wins
+            git_or_die("config", key, value)
+    if git("rev-parse", "-q", "--verify", "HEAD").returncode != 0:
+        git_or_die("add", "-A")
+        git_or_die("commit", "-q", "--allow-empty", "-m", first_commit)
+
+
+def installed_manually():
+    out = output_of(["apt-mark", "showmanual"])
+    if out is None:
+        die("apt-mark showmanual failed")
+    return set(out.split())
+
+
+def extra_packages():
+    """Manually installed packages that the image didn't come with."""
+    image = {line.split()[0] for line in (read(IMAGE_PACKAGES) or "").splitlines() if line.strip()}
+    if not image:
+        die(f"no image package list ({IMAGE_PACKAGES}, written by the image build): can't tell "
+            "your extra packages from the image's")
+    return sorted(installed_manually() - image)
+
+
+def write_packages_txt(packages):
+    path = USER_DIR / "packages.txt"
+    before = [x for x in (read(path) or "").split("\n") if x and not x.startswith("#")]
+    dropped = sorted(set(before) - set(packages))
+    if dropped:
+        print(f"packages.txt: no longer installed, dropped: {' '.join(dropped)} "
+              "(the earlier list is in git)")
+    path.write_text("# Extra packages: installed by hand, not part of the image. Written by\n"
+                    "# `phonectl user export`; `phonectl user import` installs them.\n"
+                    + "".join(f"{p}\n" for p in packages))
+    git("add", "--", "packages.txt")                     # only this file
+    git("commit", "-q", "-m", "user export: packages.txt", "--", "packages.txt")
+
+
+def layer_entries():
+    """The user layer for the archive: ([(name relative to home, path, link target or
+    None)], [(name, why left out)])."""
+    roots = [(rel, (HOME / rel).resolve()) for rel in (".config/lpl", ".local/bin")]
+    entries, skipped = [], []
+    for rel, root in roots:
+        for folder, dirs, files in os.walk(root):
+            inside = Path(folder).relative_to(root)
+            for name in sorted(dirs + files):
+                path = Path(folder) / name
+                local = inside / name
+                arc = f"{rel}/{local}"
+                top_layer = rel == ".config/lpl" and inside == Path(".")
+                why, link = None, None
+                if top_layer and name in (".git", *GENERATED):
+                    why = ""                              # handled separately: no message
+                elif name == ".git":
+                    why = "a git repository's own data"
+                elif secret_name(local):
+                    why = "name looks like a secret"
+                elif path.is_symlink():
+                    target = Path(os.path.realpath(path))
+                    for other, other_root in roots:
+                        if target.is_relative_to(other_root):
+                            link = os.path.relpath(f"{other}/{target.relative_to(other_root)}",
+                                                   os.path.dirname(arc))
+                    if link is None:
+                        why = "link out of the user layer"
+                elif path.is_file():
+                    try:
+                        if SECRET_TEXT.search(path.read_bytes()):
+                            why = "contents look like a secret"
+                    except OSError as e:
+                        why = f"unreadable: {e.strerror}"
+                elif not path.is_dir():
+                    why = "not a file"
+                if why is None:
+                    entries.append((arc, path, link))
+                    continue
+                if why:
+                    skipped.append((arc, why))
+                if name in dirs:
+                    dirs.remove(name)                     # don't walk into it
+    return entries, skipped
+
+
+def history_secret():
+    """Why the layer's git history must stay out of the archive, or None."""
+    names = git_or_die("-c", "core.quotePath=false", "log", "--all", "--format=", "--name-only")
+    for name in names.decode(errors="replace").splitlines():
+        if name and secret_name(name):
+            return f"it holds a file named like a secret: {name}"
+    objects = git_or_die("rev-list", "--all", "--objects").split(b"\n")
+    r = git("cat-file", "--batch", stdin=b"".join(o.split()[0] + b"\n" for o in objects if o))
+    if r.returncode != 0:
+        return "it can't be checked (git cat-file failed)"
+    data, at = r.stdout, 0
+    while at < len(data):                      # "SHA TYPE SIZE\nCONTENT\n" per object
+        end = data.index(b"\n", at)
+        sha, _, size = data[at:end].split()
+        content = data[end + 1:end + 1 + int(size)]
+        if SECRET_TEXT.search(content):
+            return f"object {sha[:10].decode()} has contents that look like a secret"
+        at = end + int(size) + 2
+    return None
+
+
+def tar_add(tar, name, data=None, mode=0o644, link=None, mtime=None):
+    info = tarfile.TarInfo(name)
+    info.mode, info.mtime = mode, int(mtime or time.time())
+    if link is not None:
+        info.type, info.linkname = tarfile.SYMTYPE, link
+    elif data is None:
+        info.type = tarfile.DIRTYPE
+    else:
+        info.size = len(data)
+    tar.addfile(info, None if data is None else io.BytesIO(data))
+
+
+def user_export(target):
+    user_init()
+    out = Path(target or HOME / f"lpl-user-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz").absolute()
+    if out.exists():
+        die(f"{out} exists")
+    if any(out.resolve().is_relative_to(d.resolve()) for d in (USER_DIR, USER_BIN)):
+        die("write the archive outside the user layer")
+    packages = extra_packages()
+    write_packages_txt(packages)
+    entries, skipped = layer_entries()
+    no_history = history_secret()
+    part = out.with_name(out.name + ".part")
+    try:
+        with tempfile.TemporaryDirectory() as tmp, \
+                open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f, \
+                tarfile.open(fileobj=f, mode="w:gz") as tar:
+            manifest = {"format": ARCHIVE_FORMAT, "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                        "host": os.uname().nodename, "packages": packages,
+                        "history": no_history is None}
+            tar_add(tar, "manifest.json", json.dumps(manifest, indent=2).encode())
+            if no_history is None:
+                bundle = Path(tmp) / "history.bundle"
+                git_or_die("bundle", "create", str(bundle), "--all")
+                tar_add(tar, "history.bundle", bundle.read_bytes())
+            for rel in (".config/lpl", ".local/bin"):
+                tar_add(tar, f"home/{rel}", mode=0o755)
+            for arc, path, link in entries:
+                st = path.lstat()
+                data = path.read_bytes() if link is None and path.is_file() else None
+                tar_add(tar, f"home/{arc}", data, st.st_mode & 0o777, link, st.st_mtime)
+        part.rename(out)
+    except OSError as e:
+        die(f"export failed: {e}")
+    finally:
+        part.unlink(missing_ok=True)
+    print(f"exported {sum(1 for _, p, k in entries if k is not None or p.is_file())} files to {out}")
+    print(f"extra packages: {' '.join(packages) or 'none'}")
+    if no_history:
+        print(f"WARNING: git history left out: {no_history}")
+    for arc, why in skipped:
+        print(f"left out: ~/{arc} ({why})")
+    if store_ids():
+        print(f"left out: the received SMS ({len(store_ids())}, ~/{SMS_STORE.relative_to(HOME)})")
+    print("Copy it off the phone before flashing; it holds your personal files.")
+
+
+def package_installed(name):
+    return output_of(["dpkg-query", "-W", "-f", "${db:Status-Status}", name]) == "installed"
+
+
+# All root steps of an import in one sudo call, so the password is asked once. $1: names
+# to mark as manually installed (space separated); the others: packages to install.
+# Names are checked against PACKAGE_NAME before they get here.
+INSTALL_SH = r"""
+auto=$1; shift
+[ -z "$auto" ] || apt-mark manual -- $auto
+[ $# -gt 0 ] || exit 0
+apt-get update || echo "phonectl: apt-get update failed (network?)" >&2
+known=
+for p; do apt-cache policy "$p" | grep -q "Candidate: [^(]" && known="$known $p"; done
+[ -z "$known" ] || apt-get install -y --no-remove -- $known
+"""
+
+
+def install_packages(packages):
+    """Install what is missing; returns the names that could not be installed."""
+    missing = [p for p in packages if not package_installed(p)]
+    # installed already, but only as a dependency: keep it in the next export
+    auto = sorted(set(packages) - set(missing) - installed_manually()) if packages else []
+    if not (missing or auto):
+        return []
+    if missing:
+        print(f"installing: {' '.join(missing)}", flush=True)
+    if sudo("install packages", "sh", "-c", INSTALL_SH, "sh", " ".join(auto), *missing).returncode:
+        print(f"phonectl: the package step failed. {SUDO_HELP}", file=sys.stderr)
+    return [p for p in missing if not package_installed(p)]
+
+
+def user_import(source):
+    cache = HOME / ".cache"
+    cache.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+        tmp = Path(tmp)
+        try:
+            with tarfile.open(source) as tar:       # "data": nothing outside tmp
+                tar.extractall(tmp, filter="data")
+            manifest = json.loads((tmp / "manifest.json").read_text())
+            packages = manifest["packages"]
+            if manifest["format"] != ARCHIVE_FORMAT or not (tmp / "home/.config/lpl").is_dir():
+                raise ValueError("unknown format")
+            if not all(isinstance(p, str) and PACKAGE_NAME.fullmatch(p) for p in packages):
+                raise ValueError("odd package name in the manifest")
+        except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as e:
+            die(f"not a user-layer archive: {source}: {e}")
+        history = tmp / "history.bundle"
+        if history.is_file():
+            r = subprocess.run(["git", "clone", "-q", "--mirror", str(history),
+                                str(tmp / "repo.git")], capture_output=True, text=True)
+            if r.returncode != 0:
+                die(f"can't read the git history in {source}: {r.stderr.strip()}")
+        # everything is readable: now replace, keeping what was there
+        state = HOME / ".local/state/lpl"
+        state.mkdir(parents=True, exist_ok=True)
+        backup = Path(tempfile.mkdtemp(prefix=f"backup-{time.strftime('%Y%m%d-%H%M%S')}-", dir=state))
+        old = backup / "config-lpl"
+        if USER_DIR.exists() or USER_DIR.is_symlink():
+            shutil.move(USER_DIR, old)
+        USER_DIR.parent.mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(tmp / "home/.config/lpl/.git", ignore_errors=True)   # only the bundle
+        shutil.move(tmp / "home/.config/lpl", USER_DIR)
+        for name in GENERATED:
+            if (old / name).is_file():
+                shutil.copy(old / name, USER_DIR / name)
+        USER_BIN.mkdir(parents=True, exist_ok=True)
+        for new in sorted((tmp / "home/.local/bin").glob("*")):
+            there = USER_BIN / new.name
+            if there.exists() or there.is_symlink():
+                (backup / "bin").mkdir(exist_ok=True)
+                shutil.move(there, backup / "bin" / new.name)
+            shutil.move(new, there)
+        if history.is_file():
+            shutil.move(tmp / "repo.git", USER_DIR / ".git")
+            git_or_die("config", "core.bare", "false")
+            git("config", "--remove-section", "remote.origin")
+            git_or_die("reset", "-q")
+    message = f"user import: {Path(source).name}"
+    user_init(message)                   # an archive without history: the first commit
+    if git_or_die("status", "--porcelain"):
+        git_or_die("add", "-A")
+        git_or_die("commit", "-q", "-m", message)
+    print(f"restored the user layer (what it replaced: {backup})")
+    if subprocess.run(["sh", SESSION_FILES], env=session_env()).returncode != 0:
+        print(f"phonectl: {SESSION_FILES} failed", file=sys.stderr)
+    failed = install_packages(packages)
+    if pids("sway"):
+        cmd_reload([])
+        if not SETUP_ADMIN.exists() and not start_lock_pending() and font_changed():
+            apply_font()                 # open terminals: the imported font size
+        print("reloaded (internal_output and browser_preload: from the next session)")
+    if failed:
+        die(f"not installed: {' '.join(failed)}\n  (network? a package from a repository that "
+            "isn't set up here?) Fix it and run the import again.")
+
+
+def cmd_user(args):
+    if UID == 0:
+        die("run as the phone user, not root")
+    if args == ["init"]:
+        user_init()
+    elif args[:1] == ["export"] and len(args) <= 2 and not args[-1].startswith("--"):
+        user_export(args[1] if len(args) == 2 else None)
+    elif args[:1] == ["import"] and len(args) == 2 and not args[1].startswith("--"):
+        user_import(args[1])
+    else:
+        die(USER_USAGE)
+
+
+# ---------- debug snapshot ----------
+# Evidence for a fault that a restart would wipe away (e.g. the on-screen keyboard stops
+# typing). Reads only; every command has a time limit, as something may be hanging.
+# Session state is read as the phone user (also when root runs it, so that root never
+# follows a link the phone user made); the journal and kernel stacks need root.
+
+PHONE_USER = "phone"
+DEBUG_USAGE = ("usage: phonectl debug snapshot [FILE|-]    save evidence, before restarting "
+               "anything\n  As root it includes the journal. From the laptop:\n"
+               "  ssh root@PHONE phonectl debug snapshot - > lpl-debug.tar.gz")
+
+# The keyboard and the hotplug watcher: process state and what it waits for.
+PROCESS_SH = r"""
+found=
+for p in $(pgrep $1 "$2"); do
+  [ "$p" != $$ ] || continue
+  found=1
+  echo "== pid $p: $(tr '\0' ' ' < /proc/$p/cmdline)"
+  ps -o pid,ppid,stat,lstart,time,rss,wchan:32 -p $p
+  grep -E '^(State|Threads|voluntary_ctxt|nonvoluntary_ctxt|SigBlk|SigCgt)' /proc/$p/status
+  ls -l /proc/$p/fd
+  for c in $(pgrep -P $p); do echo "child: $(ps -o pid=,stat=,args= -p $c)"; done
+done
+[ -n "$found" ] || echo "not running"
+"""
+# Where typed text goes inside the terminal: tmux (copy mode swallows keys, input off,
+# synchronized panes, a key table other than root), each pane tty's settings (flow
+# control, icanon) and its processes: which is in the foreground (tpgid, "+") and what it
+# waits for (state, wchan). 2026-12-03: letters did nothing in one pane, Ctrl+C / Ctrl+D
+# got through, a new window typed fine (TASKS).
+TMUX_SH = r"""
+tmux list-clients -F 'client #{client_tty} session=#{client_session} size=#{client_width}x#{client_height} flags=#{client_flags} key_table=#{client_key_table} prefix=#{client_prefix}'
+tmux list-panes -a -F 'pane #{pane_id} #{window_index}.#{pane_index} #{pane_tty} pid=#{pane_pid} active=#{window_active}#{pane_active} in_mode=#{pane_in_mode} mode=#{pane_mode} input_off=#{pane_input_off} synchronized=#{pane_synchronized} synchronize-panes=#{synchronize-panes} dead=#{pane_dead} command=#{pane_current_command}'
+tmux list-panes -a -F '#{pane_id} #{pane_tty} #{pane_pid}' | while read -r id t p; do
+  echo "== $id $t (pane process $p)"
+  stty -a -F "$t"
+  ps -o pid,ppid,pgid,tpgid,stat,wchan:32,lstart,args -t "${t#/dev/}"
+  grep -E '^(State|SigBlk|SigIgn|SigCgt)' /proc/$p/status
+done
+"""
+SNAPSHOT_SESSION = [                          # (file in the archive, command)
+    ("screenshot.png", ["grim", "-"]),
+    ("sway-seats.json", ["swaymsg", "-r", "-t", "get_seats"]),
+    ("sway-inputs.json", ["swaymsg", "-r", "-t", "get_inputs"]),
+    ("sway-tree.json", ["swaymsg", "-r", "-t", "get_tree"]),
+    ("sway-outputs.json", ["swaymsg", "-r", "-t", "get_outputs"]),
+    ("keyboard.txt", ["sh", "-c", PROCESS_SH, "sh", "-x", KBD]),
+    ("watch.txt", ["sh", "-c", PROCESS_SH, "sh", "-f", "phonectl watch$"]),
+    ("sms-watch.txt", ["sh", "-c", PROCESS_SH, "sh", "-f", "phonectl sms watch$"]),
+    ("sockets.txt", ["ss", "-xp"]),
+    ("tmux.txt", ["sh", "-c", TMUX_SH]),
+    ("status.json", ["phonectl", "status", "--json"]),
+    ("power.json", ["phonectl", "power", "status", "--json"]),
+    ("bars.json", ["phonectl", "bar", "status", "--json"]),
+    ("browser.json", ["phonectl", "browser", "status", "--json"]),
+    ("firewall.json", ["phonectl", "firewall", "status", "--json"]),
+    ("modem.json", ["phonectl", "modem", "status", "--json"]),
+    ("data.json", ["phonectl", "data", "status", "--json"]),
+    ("processes.txt", ["ps", "-eo", "pid,ppid,user,stat,wchan:32,lstart,time,rss,args", "--forest"]),
+    ("input-devices.txt", ["cat", "/proc/bus/input/devices"]),
+    # flags such as lpl-screen-off.* (the lock ignores input while it exists)
+    ("runtime-dir.txt", ["sh", "-c", 'ls -la --time-style=full-iso "$XDG_RUNTIME_DIR"']),
+    ("logs.txt", ["sh", "-c", 'cd "$HOME/.cache" && for f in sway.log sway.log.1 lpl-*.log*; do '
+                  '[ ! -f "$f" ] || { echo "==> $f"; tail -n 300 "$f"; }; done']),
+]
+SNAPSHOT_ROOT = [
+    ("journal.txt", ["journalctl", "--since", "-10min", "--no-pager", "-o", "short-precise"]),
+    ("dmesg.txt", ["sh", "-c", "dmesg | tail -n 300"]),
+    ("nftables.txt", ["nft", "list", "ruleset"]),    # with the dropped-packet counter
+    # + the terminal: foot, the tmux server, everything on the phone user's ptys (panes)
+    ("kernel-stacks.txt", ["sh", "-c", f'for p in $(pgrep -x {KBD}) $(pgrep -x sway) '
+                           '$(pgrep -x foot) $(pgrep -x "tmux: server") '
+                           f'$(ps -u {PHONE_USER} -o pid=,tty= | awk \'$2 ~ /^pts/ {{print $1}}\'); do '
+                           'echo "== $p $(cat /proc/$p/comm)"; cat /proc/$p/stack; done']),
+]
+
+
+def snapshot_run(cmd, env):
+    """(output, note) of cmd: stdout and stderr, for at most 10 s."""
+    try:
+        r = subprocess.run(["timeout", "-k", "2", "10", *cmd], env=env, capture_output=True,
+                           stdin=subprocess.DEVNULL, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return b"", str(e)
+    note = {0: "ok", 124: "timed out"}.get(r.returncode, f"exit {r.returncode}")
+    if cmd[0] == "grim" and r.returncode:                 # no half a picture
+        return r.stderr, note
+    return r.stdout + r.stderr, note
+
+
+def debug_snapshot(target):
+    if target == "-" and sys.stdout.isatty():
+        die("that is a compressed archive: redirect it to a file (> lpl-debug.tar.gz)")
+    try:
+        user = pwd.getpwnam(PHONE_USER)
+    except KeyError:
+        die(f"no user '{PHONE_USER}'")
+    as_user = ["runuser", "-u", PHONE_USER, "--"] if UID == 0 else []
+    env = session_env(user.pw_uid if UID == 0 else UID)
+    name = f"lpl-debug-{time.strftime('%Y%m%d-%H%M%S')}"
+    buffer, notes = io.BytesIO(), []
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        for file, cmd in SNAPSHOT_SESSION + SNAPSHOT_ROOT:
+            root_only = (file, cmd) in SNAPSHOT_ROOT
+            if root_only and UID != 0:
+                data, note = b"not collected: needs root\n", "needs root"
+            else:
+                data, note = snapshot_run(cmd if root_only else as_user + cmd, env)
+            notes.append(f"{file}: {note}")
+            tar_add(tar, f"{name}/{file}", data, 0o600)
+        head = (f"taken {time.strftime('%Y-%m-%d %H:%M:%S %z')} by uid {UID}\n"
+                f"{' '.join(os.uname())}\nuptime_s {read('/proc/uptime')}\n\n")
+        tar_add(tar, f"{name}/snapshot.txt", (head + "\n".join(notes) + "\n").encode(), 0o600)
+    if target == "-":
+        sys.stdout.buffer.write(buffer.getvalue())
+    else:
+        out = Path(target or HOME / f"{name}.tar.gz").absolute()
+        try:
+            with open(os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+                f.write(buffer.getvalue())
+        except OSError as e:
+            die(f"can't write {out}: {e.strerror}")
+        print(f"saved {out}")
+    failed = [n for n in notes if not n.endswith(": ok")]
+    print("snapshot taken" + (f"; incomplete: {', '.join(failed)}" if failed else "")
+          + ". It holds a screenshot and logs: keep it private.", file=sys.stderr)
+
+
+def cmd_debug(args):
+    if args[:1] != ["snapshot"] or len(args) > 2 or args[-1].startswith("--"):
+        die(DEBUG_USAGE)
+    debug_snapshot(args[1] if len(args) == 2 else None)
+
+
+# ---------- main ----------
+
+VERBS = {
+    "status":     (cmd_status,     "status [--json]                 system + session state"),
+    "win":        (cmd_win,        "win list|next|prev|go N         tmux windows"),
+    "term":       (cmd_term,       "term                            run the main terminal (sway starts it)"),
+    "font":       (cmd_font,       "font bigger|smaller|set N|get [--json]  terminal font size"),
+    "kbd":        (cmd_kbd,        "kbd show|hide|toggle|restart    on-screen keyboard"),
+    "app":        (cmd_app,        "app list|open NAME [--focus|--new]|menu|pick  apps"),
+    "browser":    (cmd_browser,    "browser toggle|show|open URL|window|status [--json]  browser overlay"),
+    "notify":     (cmd_notify,     "notify [--urgency U] TITLE [BODY] | list [--json] | dismiss [--all|ID]"),
+    "lock":       (cmd_lock,       "lock [--on-start]               lock the screen (PIN pad)"),
+    "power":      (cmd_power,      "power button|blank|wake|status [--json]|inhibit|restart|off  screen, stay awake, restart"),
+    "suspend":    (cmd_suspend,    "suspend                         lock and suspend"),
+    "sleep":      (cmd_sleep,      "sleep on|off|status [--json]    suspend when locked (Sleep tile)"),
+    "battery":    (cmd_battery,    "battery [--json]                charge, current, average, time left"),
+    "bar":        (cmd_bar,        "bar status [--json]|restart  status bar and nav bar"),
+    "quick":      (cmd_quick,      "quick show|hide|toggle|status [--json]  quick settings panel"),
+    "brightness": (cmd_brightness, "brightness [get|set N|+N|-N] [--json]  screen brightness, percent"),
+    "volume":     (cmd_volume,     "volume [get|set N|+N|-N|mute|unmute] [--json]  output volume (speaker / headphones), percent"),
+    "wifi":       (cmd_wifi,       "wifi status|on|off|list [--scan]|connect SSID [--json]  Wi-Fi (iwd)"),
+    "bt":         (cmd_bt,         "bt on|off|status [--json]       Bluetooth switch"),
+    "firewall":   (cmd_firewall,   "firewall status [--json]        inbound firewall: loaded, checksum"),
+    "modem":      (cmd_modem,      "modem status [--json]           mobile modem, SIM, network"),
+    "data":       (cmd_data,       "data on|off|status [--json]|roaming on|off|apn NAME  mobile data"),
+    "sms":        (cmd_sms,        "sms list|read ID [--json]|delete ID|watch  received SMS"),
+    "sim":        (cmd_sim,        "sim unlock                      enter the SIM PIN (one attempt)"),
+    "vnc":        (cmd_vnc,        "vnc on [OUTPUT]|off|status [--json]  remote screen (localhost, via SSH)"),
+    "display":    (cmd_display,    "display list|internal|on|off NAME  screens"),
+    "mode":       (cmd_mode,       "mode phone|desk                 UI profile"),
+    "screen":     (cmd_screen,     "screen                          text of the main terminal"),
+    "screenshot": (cmd_screenshot, "screenshot [FILE|-]             PNG of the screen"),
+    "reload":     (cmd_reload,     "reload                          reload sway + tmux config"),
+    "watch":      (cmd_watch,      "watch                           display/keyboard hotplug hooks (sway starts it)"),
+    "timezone":   (cmd_timezone,   "timezone [NAME] [--json]        show / set the time zone"),
+    "hook":       (cmd_hook,       "hook EVENT [ARGS]               run hooks for EVENT"),
+    "user":       (cmd_user,       "user init|export [FILE]|import FILE  the user layer (save, restore)"),
+    "debug":      (cmd_debug,      "debug snapshot [FILE|-]         save evidence of a fault (root: + journal)"),
+    "setup":      (cmd_setup,      "setup | setup status [--json]   first start: the admin password (release images)"),
+    "ssh":        (cmd_ssh,        "ssh keys [--json]|import gh:USER|lp:USER|remove FP|pair  SSH keys for phone"),
+}
+
+
+def main(argv):
+    if not argv or argv[0] in ("help", "-h", "--help"):
+        print("usage: phonectl VERB [ARGS]\n")
+        for _, help_text in VERBS.values():
+            print("  " + help_text)
+        return
+    verb = VERBS.get(argv[0])
+    if not verb:
+        die(f"unknown verb '{argv[0]}' (try: phonectl help)")
+    if setup_blocks(argv):
+        die("finish the first start first: the admin password, in the terminal "
+            "(phonectl setup)")
+    verb[0](argv[1:])
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

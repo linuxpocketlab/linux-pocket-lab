@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# No sound card after some boots (6.18): reconnect the audio DSP's QRTR channel if its
+# services didn't appear. See /usr/share/lpl/adsp-link.sh.
+[Unit]
+Description=Linux Pocket Lab audio DSP link check (sound card workaround)
+
+[Service]
+# simple, not oneshot: the boot doesn't wait for it
+Type=simple
+ExecStart=/usr/share/lpl/adsp-link.sh
+
+[Install]
+WantedBy=multi-user.target

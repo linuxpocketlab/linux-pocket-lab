@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Linux Pocket Lab sway config.
+# Keep device-specific settings out of here; output scale comes from session.sh.
+
+set $mod Mod4
+# The terminal starts behind `phonectl lock --on-start`: with lock_on_start=yes in
+# /etc/lpl/device.conf (device images, ADR 0014) the PIN pad comes first; otherwise
+# it returns at once. The status and nav bars wait for the same lock (phonectl bar run).
+# `phonectl term` is foot with the tmux session "main" and the size of `phonectl font`.
+set $term phonectl lock --on-start && phonectl term
+
+# Written by session.sh: $internal (built-in screen), its scale and mode.
+include ~/.config/lpl/output.conf
+
+# Phone-only UI stays on the built-in screen when another display appears (ADR 0005):
+# workspace 1 (main terminal), the browser overlay's workspace, the bars (bars.py) and
+# the on-screen keyboard (kbd.sh).
+workspace 1 output $internal
+workspace web output $internal
+
+# No X11 apps (and no Xwayland installed: it logged an error at every start)
+xwayland disable
+
+default_border none
+default_floating_border none
+focus_follows_mouse no
+
+# A new main terminal always gets the keyboard. One started while the browser overlay is
+# shown (e.g. `swaymsg exec` over SSH) would open on the overlay's workspace: move it back.
+for_window [app_id="lpl-main" workspace="web"] move container to workspace 1
+for_window [app_id="lpl-main"] focus
+
+# Main terminal with the tmux session "main"
+exec $term
+# Status bar (top, as high as the notch) and nav bar (bottom); buttons call phonectl
+exec phonectl bar run
+# With browser_preload=yes (device.conf): start the browser hidden, so ⊕ is instant
+exec phonectl browser preload
+# On-screen keyboard (starts hidden; phonectl kbd show|hide|toggle)
+exec /usr/share/lpl/kbd.sh
+# Notifications on the built-in screen (phonectl notify; config: /etc/lpl/mako/config)
+exec mako -c /etc/lpl/mako/config --output $internal
+# "New SMS" and "SIM locked" notifications, the on-sms hook (ADR 0023)
+exec phonectl sms watch
+# Hotplug hooks: on-display-connect|disconnect, on-keyboard-connect|disconnect NAME;
+# hides the on-screen keyboard while a hardware keyboard is connected
+exec phonectl watch
+
+# Browser overlay (phonectl browser toggle | open URL): its own workspace, so the window
+# fills the space between the bars and the keyboard; `phonectl browser window` tiles it
+# next to the terminal (ADR 0005, 0010, 0017).
+for_window [app_id="lpl-browser"] move container to workspace web
+
+# Power button, also while locked: short press = lock + screen off, again = screen on
+# (ADR 0018). On release, so that a long press (logind: power off) does nothing here.
+bindsym --locked --release XF86PowerOff exec phonectl power button
+
+# Volume keys (ADR 0026): the current output's volume, 5 % a press. Not --locked: while
+# the PIN pad is up (and so while the screen is off) they change nothing.
+bindsym XF86AudioRaiseVolume exec phonectl volume +5
+bindsym XF86AudioLowerVolume exec phonectl volume -5
+
+# Hardware keyboard shortcuts (first-class, see ADR 0005)
+bindsym $mod+Return exec $term
+bindsym $mod+k exec phonectl kbd toggle
+bindsym $mod+n exec phonectl win next
+bindsym $mod+p exec phonectl win prev
+bindsym $mod+space exec phonectl app menu
+bindsym $mod+b exec phonectl browser toggle
+bindsym $mod+Shift+c reload
+bindsym $mod+Shift+e exit
+
+# User additions
+include ~/.config/lpl/sway.d/*
+# Last: while phonectl has the built-in screen off, this keeps it (and touch) off over a
+# `sway reload` (phonectl power, screen_conf)
+include ~/.cache/lpl-screen.conf

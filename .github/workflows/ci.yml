@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Build the amd64 dev image (debos container) and run `make test` in KVM.
+# Pushes to main that change only docs don't run this; pull requests always do, because
+# branch protection requires this job (`ci`) and a skipped required check would block the
+# merge. A newer push cancels a running one; no fallback to slow software emulation.
+# Pull requests from forks are safe to run here: no secrets are used, the token is
+# read-only (permissions below) and not kept in the checkout, and nothing is published.
+# GitHub asks a maintainer to approve the first run of an outside contributor (repo
+# setting "Actions > Fork pull request workflows"). Never switch this to
+# pull_request_target: that would run a fork's code with this repo's rights.
+name: ci
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**', '.github/workflows/arm64.yml']
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ci:   # the required status check on main (branch protection)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false   # the build runs the PR's code: no token in .git/config
+
+      # Standard runners have /dev/kvm, but only root may open it: a udev rule fixes that.
+      - name: KVM access
+        run: |
+          ls -l /dev/kvm || { echo "::error::no /dev/kvm on this runner"; exit 1; }
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle   # trigger is asynchronous
+          [ -r /dev/kvm ] && [ -w /dev/kvm ] || { echo "::error::/dev/kvm not usable"; exit 1; }
+          ls -l /dev/kvm
+
+      - name: Host tools (QEMU)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86
+          qemu-system-x86_64 --version | head -1
+          if qemu-system-x86_64 -device help | grep -q '"virtio-multitouch-pci"'; then
+            echo "virtio-multitouch-pci: available" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "virtio-multitouch-pci: missing" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Throwaway key: build-image.sh injects ~/.ssh/id_ed25519.pub, the tests log in with it.
+      - name: SSH key (throwaway)
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          ssh-keygen -q -t ed25519 -N '' -C lpl-ci -f ~/.ssh/id_ed25519
+
+      - name: Build image (debos container)
+        run: time bash scripts/retry-on-network-error.sh make image   # once more on network errors only
+        env:
+          DEBOS_RUNNER: docker
+
+      - name: make test
+        run: time make test
+
+      - name: Upload screenshots and failure log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-${{ github.run_number }}
+          path: |
+            out/screenshots/
+            out/smoke-failure.log
+          if-no-files-found: ignore
+          retention-days: 14

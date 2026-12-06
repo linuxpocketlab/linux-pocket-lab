@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Linux Pocket Lab (ADR 0020): sudo for user phone asks for ROOT's password, every
+# time; only the commands below run without one. Root has no password in the images: the
+# owner sets it on the device. Installed 0440; check a change with: visudo -cf FILE
+Defaults:phone rootpw
+Defaults:phone timestamp_timeout=0
+# rate limit on wrong passwords: /etc/pam.d/lpl-sudo
+Defaults:phone pam_service=lpl-sudo
+Defaults:phone pam_login_service=lpl-sudo
+# phonectl timezone NAME: one zone name, nothing else
+phone ALL=(root) NOPASSWD: /usr/bin/timedatectl ^set-timezone [A-Za-z][A-Za-z0-9_+/-]*$
+# phonectl suspend, power restart | off (ADR 0021): exactly these, no further arguments
+phone ALL=(root) NOPASSWD: /usr/bin/systemctl suspend, /usr/bin/systemctl reboot, /usr/bin/systemctl poweroff
+# First start of a release image (ADR 0022): the lock screen sets the first PIN, then
+# `phonectl setup` the admin (root) password. The helper refuses once each is done
+# (root's markers in /var/lib/lpl are gone). Exactly these arguments.
+phone ALL=(root) NOPASSWD: /usr/share/lpl/first-start.py pin, /usr/share/lpl/first-start.py admin
+# phonectl data | sms delete | sim unlock (ADR 0023): the modem helper, these argument
+# forms only. It checks them again and refuses `data on` without the firewall (ADR 0024).
+# `sim unlock` reads the PIN from stdin, never from the arguments (sudo logs them).
+phone ALL=(root) NOPASSWD: /usr/share/lpl/modem.py data on, /usr/share/lpl/modem.py data off, \
+    /usr/share/lpl/modem.py roaming on, /usr/share/lpl/modem.py roaming off, \
+    /usr/share/lpl/modem.py ^apn [A-Za-z0-9][A-Za-z0-9._-]*$, \
+    /usr/share/lpl/modem.py ^sms delete [0-9]+$, /usr/share/lpl/modem.py sim unlock

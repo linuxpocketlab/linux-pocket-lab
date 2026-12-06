@@ -1,0 +1,59 @@
+{{- $image := or .image "lpl-amd64.img" -}}
+{{- $sshkey := or .sshkey "" -}}
+{{- $timezone := or .timezone "Etc/UTC" -}}
+{{- $release := or .release "no" -}}
+# SPDX-License-Identifier: GPL-3.0-or-later
+# debos recipe: Linux Pocket Lab development VM (amd64, KVM, direct kernel boot).
+# Build: make image   (passes -t sshkey:"<your public key>")
+# Output in the artifact dir: lpl-amd64.img (root on partition 1), vmlinuz, initrd.img
+# release: yes = the release variant (ADR 0022; make image-release, no SSH key, no
+# wayvnc): to test the first start in a VM (make test-release).
+
+architecture: amd64
+
+actions:
+  - action: recipe
+    description: Root filesystem (shared)
+    recipe: rootfs.yaml
+    variables:
+      arch: amd64
+      kernel: linux-image-amd64
+      vnc: "{{ if eq $release "yes" }}no{{ else }}yes{{ end }}"
+      sshkey: '{{ $sshkey }}'
+      timezone: '{{ $timezone }}'
+
+  # after the last package step: what the image came with (phonectl user export, ADR 0020)
+  - action: run
+    description: Image package list
+    chroot: false
+    command: |
+      chroot "$ROOTDIR" dpkg-query -W -f '${Package}\t${Version}\n' \
+        > "$ROOTDIR/usr/share/lpl/image-packages.txt"
+
+  - action: run
+    description: machine-id made on the first boot (all images, ADR 0022)
+    chroot: true
+    script: first-boot-id.sh
+{{- if eq $release "yes" }}
+
+  - action: run
+    description: Release image - no key, no password, PIN at first start (ADR 0022)
+    chroot: true
+    script: release.sh
+{{- end }}
+
+  - action: image-partition
+    imagename: {{ $image }}
+    imagesize: 4GB
+    partitiontype: msdos
+    mountpoints:
+      - mountpoint: /
+        partition: root
+    partitions:
+      - name: root
+        fs: ext4
+        start: 1MiB
+        end: 100%
+
+  - action: filesystem-deploy
+    description: Deploy root filesystem into the image

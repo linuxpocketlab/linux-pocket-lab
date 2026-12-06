@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SSH over USB: the phone is 10.66.0.1 (same address as Mobian), the host gets
+# 10.66.0.2-.9 by DHCP. No route or DNS for the host: plugging the phone in doesn't
+# take over the host's internet. Host side: docs/first-boot-checklist.md.
+[Match]
+Name=usb0
+
+[Network]
+Address=10.66.0.1/24
+DHCPServer=yes
+ConfigureWithoutCarrier=yes
+LinkLocalAddressing=ipv6
+
+[DHCPServer]
+PoolOffset=2
+PoolSize=8
+EmitRouter=no
+EmitDNS=no

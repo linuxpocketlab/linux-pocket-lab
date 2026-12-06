@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# initramfs hook (OnePlus 6): the panel driver, so the screen works from the initramfs
+# on (kernel messages, a boot that stops before the root filesystem). MODULES=most adds
+# msm.ko and the display clocks but only the panels it finds in /sys on the *build*
+# machine, i.e. none: without this the screen keeps the bootloader's logo. udev in the
+# initramfs loads it by the DTB's "samsung,sofef00". Mobian's images get all panels
+# through plymouth, which we don't ship. Also applies to rebuilds on the phone
+# (droid-juicer, kernel updates).
+PREREQ=""
+case $1 in
+    prereqs) echo "$PREREQ"; exit 0 ;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+
+manual_add_modules panel-samsung-sofef00

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# PAM service of sudo for user phone (/etc/sudoers.d/50-lpl, ADR 0020); the password
+# asked for is root's. pam_faillock: after 5 wrong ones within 15 minutes, 10 minutes of
+# refusal, root included (even_deny_root; tally in /run/faillock, gone at a reboot;
+# `faillock --user root --reset` as root clears it). SSH key logins don't pass here, and
+# the lock screen has its own tally (lpl-lock).
+auth    requisite                    pam_faillock.so preauth even_deny_root deny=5 fail_interval=900 unlock_time=600
+auth    [success=1 default=ignore]   pam_unix.so
+auth    [default=die]                pam_faillock.so authfail even_deny_root deny=5 fail_interval=900 unlock_time=600
+auth    sufficient                   pam_faillock.so authsucc even_deny_root deny=5 fail_interval=900 unlock_time=600
+auth    requisite                    pam_deny.so
+
+session required                     pam_limits.so
+@include common-account
+@include common-session-noninteractive

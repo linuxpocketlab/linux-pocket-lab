@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Mobile data packets don't wake the phone from suspend (ADR 0018, 2026-12-03): with the
+# IPA (the modem's data path) as a wakeup source, any packet arriving over mobile data
+# woke it, while Wi-Fi is gone at every suspend and the traffic moves there; seen every
+# 3-7 min. Power, the charger and USB still wake it (other wakeup sources).
+ACTION=="add|bind", SUBSYSTEM=="platform", DRIVER=="ipa", TEST=="power/wakeup", ATTR{power/wakeup}="disabled"

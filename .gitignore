@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+out/
+*.img
+*.qcow2
+__pycache__/
+# Claude Code: local settings and worktrees stay out; shared skills are versioned
+.claude/*
+!.claude/skills/
+fake-scratch.img.*

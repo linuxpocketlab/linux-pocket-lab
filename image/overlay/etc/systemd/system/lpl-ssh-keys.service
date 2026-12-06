@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The image has no SSH host keys (ADR 0019): make them on the first boot, once; they
+# stay across reboots. A reflash makes new ones. (Not ConditionFirstBoot: also an image
+# whose first boot was cut short gets its keys.)
+[Unit]
+Description=SSH host keys, once on the first boot
+Before=ssh.service
+ConditionPathExists=!/etc/ssh/ssh_host_ed25519_key
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ssh-keygen -A
+
+[Install]
+WantedBy=ssh.service

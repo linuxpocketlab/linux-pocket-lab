@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# USB power gone (cable out): reset the USB gadget, else dwc3 keeps the old connection and
+# refuses every suspend (usb-gadget.sh, "unplugged").
+SUBSYSTEM=="power_supply", ACTION=="change", ATTR{type}=="USB", ATTR{online}=="0", RUN+="/usr/share/lpl/usb-gadget.sh unplugged"

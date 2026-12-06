@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# USB ethernet gadget for SSH over USB (see /usr/share/lpl/usb-gadget.sh). No ordering
+# against networkd: it configures usb0 whenever the interface appears.
+[Unit]
+Description=Linux Pocket Lab USB gadget (ethernet for SSH over USB)
+After=sys-kernel-config.mount systemd-modules-load.service
+Requires=sys-kernel-config.mount
+ConditionPathExists=/sys/class/udc
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/share/lpl/usb-gadget.sh start
+ExecStop=/usr/share/lpl/usb-gadget.sh stop
+
+[Install]
+WantedBy=multi-user.target

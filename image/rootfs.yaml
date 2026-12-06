@@ -1,0 +1,224 @@
+{{- $arch := .arch -}}
+{{- $kernel := .kernel -}}
+{{- $suite := or .suite "trixie" -}}
+{{- $sshkey := or .sshkey "" -}}
+{{- $vnc := or .vnc "yes" -}}
+{{- $timezone := or .timezone "Etc/UTC" -}}
+# SPDX-License-Identifier: GPL-3.0-or-later
+# debos sub-recipe: the Linux Pocket Lab root filesystem, shared by all targets.
+# Included by a target recipe (amd64-vm.yaml, arm64-qemu.yaml, devices/*) with the
+# variables arch, kernel (Debian kernel package) and sshkey; the target recipe makes the
+# image. Copies the kernel and initrd to the artifact dir as vmlinuz / initrd.img.
+# kernel: "" skips the kernel (and that copy): device recipes install theirs from a
+# device repo added after this sub-recipe (ADR 0013).
+# vnc: yes (default; dev images) installs wayvnc; no leaves it out (user images,
+# ADR 0015: optional there, `sudo apt install wayvnc`).
+# timezone: the image's time zone (build-image.sh: the building machine's, ADR 0019).
+
+architecture: {{ $arch }}
+
+actions:
+  - action: debootstrap
+    description: Minimal Debian {{ $suite }}
+    suite: {{ $suite }}
+    components: [main]
+    mirror: https://deb.debian.org/debian
+    variant: minbase
+
+  # debootstrap writes only the release itself. Security fixes and stable updates come
+  # from trixie-security / trixie-updates (Debian origin, so the Mobian pins of ADR 0013
+  # don't touch them). Device recipes append non-free-firmware to these lines.
+  # Also: apt retries a failed download 3 times (mirror hiccups; all images, kept on the
+  # device too). debootstrap above has no retry: CI reruns a build once on a network
+  # error (scripts/retry-on-network-error.sh).
+  - action: run
+    description: Debian security + updates sources, apt retries
+    chroot: true
+    command: |
+      set -e
+      echo 'Acquire::Retries "3";' > /etc/apt/apt.conf.d/80-lpl-retries
+      cat > /etc/apt/sources.list <<EOF
+      deb https://deb.debian.org/debian {{ $suite }} main
+      deb https://deb.debian.org/debian {{ $suite }}-updates main
+      deb https://security.debian.org/debian-security {{ $suite }}-security main
+      EOF
+      for s in {{ $suite }} {{ $suite }}-updates {{ $suite }}-security; do
+        grep -q "^deb .* $s main" /etc/apt/sources.list || { echo "missing source: $s" >&2; exit 1; }
+      done
+      apt-get update
+      DEBIAN_FRONTEND=noninteractive apt-get -y upgrade
+
+  - action: apt
+    description: Base system
+    recommends: false
+    packages:
+      - systemd-sysv
+      - udev
+      - dbus
+      - dbus-user-session
+      - libpam-systemd
+{{- if $kernel }}
+      - {{ $kernel }}
+{{- end }}
+      - initramfs-tools
+      - sudo
+      - openssh-server
+      - iproute2
+      # Wi-Fi: iwd alone, own DHCP (overlay etc/iwd/main.conf; ADR 0004)
+      - iwd
+      - wireless-regdb
+      # inbound firewall (ADR 0024): /etc/nftables.conf from the overlay, no daemon
+      - nftables
+      # mobile data and SMS (ADR 0023). Pulls in polkitd (a hard dependency), which
+      # grants nothing (overlay etc/polkit-1/rules.d/00-lpl.rules). No Recommends.
+      - modemmanager
+      - ca-certificates
+      - tzdata
+      # Clock over the network (ADR 0016): the OnePlus 6's RTC can't be relied on
+      - systemd-timesyncd
+      - less
+
+  - action: apt
+    description: UI and tools
+    recommends: false
+    packages:
+      - sway
+      - foot
+      - tmux
+      - grim
+      - wlr-randr
+      - fonts-dejavu-core
+      - python3
+      - jq
+      - fzf
+      - rsync
+      # the user layer is a git repository (ADR 0020)
+      - git
+      - procps
+      - htop
+      - nano
+      - mc
+      - firefox-esr
+      - mako-notifier
+      # lock screen (ADR 0012): lock.py = GTK3 + gtk-session-lock, PAM via pampy
+      - python3-gi
+      - gir1.2-gtk-3.0
+      # status bar and nav bar (ADR 0017): layer-shell surfaces from Python GTK
+      - gir1.2-gtklayershell-0.1
+      - libgtk-layer-shell0
+      - gir1.2-gtksessionlock-0.1
+      - libgtk-session-lock0
+      - python3-pampy
+      # Sound (ADR 0026): PipeWire + WirePlumber as the phone user's services (Debian
+      # enables them for every user but root), the PulseAudio socket for the browser,
+      # ALSA's default device into PipeWire. wpctl / pw-play / pw-record: pipewire-bin.
+      - pipewire
+      - pipewire-pulse
+      - wireplumber
+      - pipewire-alsa
+
+{{- if eq $vnc "yes" }}
+
+  - action: apt
+    description: Remote screen (dev images, ADR 0015) - off by default, phonectl vnc
+    recommends: false
+    packages:
+      - wayvnc
+{{- end }}
+
+  - action: run
+    description: Optional packages (may be missing; warn instead of failing)
+    chroot: true
+    command: |
+      for p in wvkbd lisgd; do
+        apt-get install -y --no-install-recommends "$p" || echo "WARN: package $p not available"
+      done
+
+  # Last apt step: systemd-resolved turns /etc/resolv.conf into a symlink into /run,
+  # which breaks name resolution for any later apt run in the chroot.
+  - action: apt
+    description: DNS resolver
+    recommends: false
+    packages:
+      - systemd-resolved
+
+  - action: overlay
+    description: Linux Pocket Lab files
+    source: overlay
+
+  - action: run
+    description: Overlay permissions (normalize; checkout modes depend on the host)
+    chroot: false
+    # git keeps only the x bit; on-disk modes vary per checkout (0664, 0600, ...) and
+    # debos copies them 1:1. Make every overlay path 0644 / 0755 (dirs, executables).
+    # A file that must stay private needs an explicit chmod in a later step.
+    command: |
+      cd "$RECIPEDIR/overlay" && find . -mindepth 1 -exec chmod u=rwX,go=rX "$ROOTDIR/{}" \;
+
+  - action: run
+    description: Name in os-release (ADR 0025)
+    chroot: true
+    script: os-release.sh
+
+  - action: run
+    description: User, permissions, services
+    chroot: true
+    command: |
+      set -e
+      # persistent shell history for every user created from here on (ADR 0019)
+      printf '\n# Linux Pocket Lab\n. /usr/share/lpl/bashrc\n' >> /etc/skel/.bashrc
+      # not in input or video (ADR 0020): no process of phone reads the touchscreen or
+      # keyboards; sway gets its devices from logind
+      useradd -m -s /bin/bash -G sudo phone
+      getent group render >/dev/null && usermod -aG render phone
+      echo "phone:1234" | chpasswd   # numeric: also the lock screen PIN (ADR 0012)
+      install -d -m 0700 -o phone -g phone /var/lib/lpl/faillock   # lock screen tally (pam.d/lpl-lock)
+      # polkit's password helper is setuid root and checks a password for any local user,
+      # without sudo's rate limit. Our polkit rule refuses every action, so nothing needs
+      # it (ADR 0023). dpkg keeps the override across upgrades of polkitd.
+      dpkg-statoverride --update --add root root 0755 /usr/lib/polkit-1/polkit-agent-helper-1
+      [ "$(stat -c %a /usr/lib/polkit-1/polkit-agent-helper-1)" = 755 ]
+      # sudo for phone: root's password, except the allowlist (overlay, ADR 0020). Root
+      # has no password in the image.
+      chmod 0440 /etc/sudoers.d/50-lpl
+      visudo -c
+      case "$(getent shadow root | cut -d: -f2)" in '*'*|'!'*) ;; *) echo "root has a password" >&2; exit 1 ;; esac
+      chmod 0755 /usr/local/bin/phonectl /usr/share/lpl/*.sh /usr/share/lpl/*.py /usr/share/lpl/hooks/*.d/*
+      KEY='{{ $sshkey }}'
+      if [ -n "$KEY" ]; then
+        install -d -m 0700 -o phone -g phone /home/phone/.ssh
+        echo "$KEY" > /home/phone/.ssh/authorized_keys
+        chown phone:phone /home/phone/.ssh/authorized_keys
+        chmod 0600 /home/phone/.ssh/authorized_keys
+        # the same key for root: the laptop's way to administer (make sync, tests). Every
+        # build that gets a key (the owner's own); a release image gets none (ADR 0020).
+        install -d -m 0700 /root/.ssh
+        install -m 0600 /home/phone/.ssh/authorized_keys /root/.ssh/authorized_keys
+      fi
+      # SSH keys added on the device (phonectl ssh, ADR 0022): root's directory
+      install -d -m 0755 /etc/ssh/authorized_keys
+      # No SSH host keys in the image: lpl-ssh-keys.service makes them on the first
+      # boot (ADR 0019). openssh-server's install made some in this build.
+      rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub
+      # The client's locale (LANG, LC_*) is mostly one this system doesn't have: every SSH
+      # login warned. Not accepted (a drop-in can't take AcceptEnv back; sshd_config.d/
+      # lpl.conf accepts the rest of the line); C.UTF-8 instead, unless a LANG is configured.
+      sed -i 's/^AcceptEnv /# lpl: not the client locale (sshd_config.d\/lpl.conf)\n#AcceptEnv /' /etc/ssh/sshd_config
+      ! grep -q '^AcceptEnv' /etc/ssh/sshd_config
+      # (the phone's image has the file with a comment only: append)
+      grep -qs '^LANG=' /etc/default/locale || echo 'LANG=C.UTF-8' >> /etc/default/locale
+      TZNAME='{{ $timezone }}'
+      [ -f "/usr/share/zoneinfo/$TZNAME" ] || { echo "unknown time zone: $TZNAME" >&2; exit 1; }
+      ln -sfn "/usr/share/zoneinfo/$TZNAME" /etc/localtime
+      systemctl enable systemd-networkd systemd-resolved systemd-timesyncd ssh iwd nftables lpl-sleep lpl-ssh-keys \
+        ModemManager lpl-modem-enable
+
+{{- if $kernel }}
+
+  - action: run
+    description: Copy kernel and initrd out for direct boot
+    chroot: false
+    command: |
+      cp "$ROOTDIR"/boot/vmlinuz-* "$ARTIFACTDIR/vmlinuz"
+      cp "$ROOTDIR"/boot/initrd.img-* "$ARTIFACTDIR/initrd.img"
+{{- end }}

@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name = "browser"
+title = "Web browser"
+glyph = "⊕"
+command = "phonectl browser show"     # the overlay, as ⊕
+type = "gui"
+desk_ok = true

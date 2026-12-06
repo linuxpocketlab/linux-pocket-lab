@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Linux Pocket Lab (ADR 0023): enable the modem once at boot (and when ModemManager is
+# restarted): SMS arrive only on an enabled modem. No data connection. ModemManager
+# doesn't do this by itself. Does nothing without a modem, without a SIM or with a locked
+# SIM. Type=exec: waiting for a slow modem never holds up the boot.
+[Unit]
+Description=Enable the modem
+After=ModemManager.service
+PartOf=ModemManager.service
+
+[Service]
+Type=exec
+ExecStart=/usr/share/lpl/modem.py boot
+
+[Install]
+WantedBy=ModemManager.service

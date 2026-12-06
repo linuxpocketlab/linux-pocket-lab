@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# App manifest: one file per app. Fields:
+#   name     unique id (used by `phonectl app open NAME`)
+#   title    shown in the launcher
+#   glyph    single character for menus / nav bar
+#   command  what to run
+#   type     "tui" (new tmux window) or "gui" (sway window)
+#   desk_ok  sensible on an external monitor (dock-mode groundwork)
+#   instances  "single" (default): opening it again goes to its window if it runs;
+#              "multi": every open is a new window (tui apps only)
+name = "shell"
+title = "Shell"
+glyph = "$"
+command = "bash"
+type = "tui"
+desk_ok = true
+instances = "multi"      # each Shell from the launcher is a new one (⌂: the first)

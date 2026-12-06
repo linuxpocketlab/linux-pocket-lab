@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Dev images only: netconsole on usb0 if netconsole= in /etc/lpl/device.conf says so
+# (/usr/share/lpl/netconsole.sh). Started by udev each time usb0 appears
+# (90-lpl-netconsole.rules), so also after the USB gadget is made again; nothing to
+# stop: the kernel keeps the target until netconsole.sh off.
+[Unit]
+Description=Linux Pocket Lab netconsole on usb0 (dev image; off unless set in device.conf)
+After=sys-kernel-config.mount
+
+[Service]
+Type=oneshot
+ExecStart=/usr/share/lpl/netconsole.sh apply

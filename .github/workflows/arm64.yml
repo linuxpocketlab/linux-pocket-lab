@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# arm64 build check (phase 1 gate): build out/arm64/ and boot it in qemu-system-aarch64
+# (TCG, emulated); build the OnePlus 6 images and check their contents (no phone).
+# Slow, so weekly + manual only (Actions minutes are limited). Scheduled runs build the
+# OnePlus 6 release image only (ADR 0022, owner 2026-11-30: instead of the locked one);
+# manual runs also build the first-boot image (input
+# `firstboot`, default true) - start one by hand before flashing (runbook step 0, owner).
+# Never on pull requests: only the schedule (on main) and people with write access
+# (workflow_dispatch) start it, so outsiders can't spend 90-minute runs.
+# Manual runs attach the checked OnePlus 6 release image to a pre-release named after the
+# commit and the run (scripts/release-assets.sh; the runbook flashes only those).
+name: arm64
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'     # Mondays 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      firstboot:
+        description: 'Also build + check the OnePlus 6 first-boot image (needed before flashing)'
+        type: boolean
+        default: true
+
+concurrency:
+  group: arm64
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test-arm64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The build still needs KVM: debos' build VM (fakemachine) is x86 and runs in KVM;
+      # only the arm64 binaries inside it are emulated.
+      - name: KVM access
+        run: |
+          ls -l /dev/kvm || { echo "::error::no /dev/kvm on this runner"; exit 1; }
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle   # trigger is asynchronous
+          [ -r /dev/kvm ] && [ -w /dev/kvm ] || { echo "::error::/dev/kvm not usable"; exit 1; }
+
+      - name: Host tools (QEMU aarch64)
+        run: |
+          sudo apt-get update -q
+          # ipxe-qemu: efi-virtio.rom for the virtio NIC (only a Recommends of qemu-system-arm)
+          sudo apt-get install -y -q --no-install-recommends qemu-system-arm ipxe-qemu
+          qemu-system-aarch64 --version | head -1
+
+      - name: SSH key (throwaway)
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          ssh-keygen -q -t ed25519 -N '' -C lpl-ci -f ~/.ssh/id_ed25519
+
+      - name: Build arm64 image (debos container)
+        run: time bash scripts/retry-on-network-error.sh make image-arm64   # once more on network errors only
+        env:
+          DEBOS_RUNNER: docker
+
+      - name: make test-arm64
+        run: time make test-arm64
+
+      - name: Upload screenshot and serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm64-${{ github.run_number }}
+          path: |
+            out/screenshots/arm64.png
+            out/arm64/serial.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  oneplus6:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    # write: the release assets (last step, manual runs). Only steps that name the token
+    # get it: fetching the pinned packages and that step, not the image builds.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # debos' build VM (fakemachine) runs in KVM, as above.
+      - name: KVM access
+        run: |
+          ls -l /dev/kvm || { echo "::error::no /dev/kvm on this runner"; exit 1; }
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle   # trigger is asynchronous
+          [ -r /dev/kvm ] && [ -w /dev/kvm ] || { echo "::error::/dev/kvm not usable"; exit 1; }
+
+      # The first-boot image gets it (own builds); the release image gets no key.
+      - name: SSH key (throwaway)
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          ssh-keygen -q -t ed25519 -N '' -C lpl-ci -f ~/.ssh/id_ed25519
+
+      # Our copies of the pinned Mobian packages (ADR 0013), from this repo's releases;
+      # build-image.sh fetches them, the builds below find them in out/oneplus6/pinned/.
+      - name: Pinned packages (our copies)
+        run: bash scripts/fetch-pinned.sh out/oneplus6/pinned
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      # The release image (no key, no password, PIN at first start, ADR 0022): every run.
+      - name: Build OnePlus 6 release image (debos container)
+        run: time bash scripts/retry-on-network-error.sh make image-oneplus6-release   # once more on network errors only
+        env:
+          DEBOS_RUNNER: docker
+
+      # The first-boot image (lock_on_start=no, wayvnc) is the one flashed first: manual
+      # runs only (about +15 min), so a green manual run covers what gets flashed.
+      - name: Build OnePlus 6 first-boot image (manual runs)
+        if: github.event_name == 'workflow_dispatch' && inputs.firstboot
+        run: time bash scripts/retry-on-network-error.sh make image-oneplus6-firstboot
+        env:
+          DEBOS_RUNNER: docker
+
+      - name: Check the artifacts (kernel, DTB, boot.img header, rootfs)
+        run: |
+          command -v debugfs || { sudo apt-get update -q && sudo apt-get install -y -q e2fsprogs; }
+          make check-oneplus6   # checks every image in out/oneplus6/
+          test -e out/oneplus6/lpl-enchilada-release.rootfs.img \
+            || { echo "::error::release image missing"; exit 1; }
+          if [ "${{ github.event_name == 'workflow_dispatch' && inputs.firstboot }}" = true ]; then
+            test -e out/oneplus6/lpl-enchilada-firstboot.rootfs.img \
+              || { echo "::error::first-boot image missing"; exit 1; }
+          fi
+
+      # Manual runs: the release image, as checked above, as assets of a pre-release
+      # oneplus6-release-<commit>-run<run id> (boot.img, rootfs .zst, package list,
+      # SHA256SUMS, SHA256SUMS.img; runbook step 0). Not the first-boot image: CI's carries
+      # a throwaway SSH key whose private half is gone with the runner, and the dev PIN 1234.
+      - name: Release assets (manual runs)
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          df -h . | tail -1
+          time bash scripts/release-assets.sh out/oneplus6
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+
+      - name: Upload boot image and package list
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oneplus6-${{ github.run_number }}
+          path: |
+            out/oneplus6/*.boot.img
+            out/oneplus6/*.packages.txt
+          if-no-files-found: ignore
+          retention-days: 14

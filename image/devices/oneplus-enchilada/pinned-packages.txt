@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Pinned Mobian packages and our copy of each (ADR 0013): the .deb and its source package
+# (.dsc + tarballs: the exact source, which we must be able to offer for the kernel) are
+# kept as assets of a GitHub release of this repo (TAG), outside git history. Mobian lists
+# one build per package and drops the old one from its pool (6.18.61-1, 2026-12-05).
+# The build (install-pinned.sh) installs each .deb from Mobian when its signed index still
+# has that version with this SHA-256, else our copy (scripts/fetch-pinned.sh, run by
+# build-image.sh), and fails if neither matches. The version must match the pin in
+# overlay/etc/apt/preferences.d/lpl-mobian. New pin: device README "Pinned packages".
+#
+# TAG                                SHA-256                                                           FILE
+pin-linux-6.18-sdm845-6.18.65-1      b77ff3e3841b03bc1347cd2cd7396f30aed2937086f3389dfc061545eec44a36  linux-image-6.18-sdm845_6.18.65-1_arm64.deb
+pin-linux-6.18-sdm845-6.18.65-1      f1760472c93a88a4ef16748a0de8707cd6588cbc1568dd58ff21ec7dfdb806b2  linux-6.18-sdm845_6.18.65-1.dsc
+pin-linux-6.18-sdm845-6.18.65-1      5d12beb520f8f9fd0fd84a0d40c8161f99441d009e2ab3c467e9dda2763dc18a  linux-6.18-sdm845_6.18.65-1.debian.tar.xz
+pin-linux-6.18-sdm845-6.18.65-1      dbbd912340cff12f592687536290de45fc7a1be0fbf5da0119dc6e8b0f87bfbb  linux-6.18-sdm845_6.18.65.orig.tar.gz
+pin-alsa-ucm-conf-1.2.14-1mobian1    c7a038f48dc56d0737731a9570c7d85b3b06e0dfaeb955787ec2256e2db8e583  alsa-ucm-conf_1.2.14-1mobian1_all.deb
+pin-alsa-ucm-conf-1.2.14-1mobian1    905c3185c10a15ae8739873dacaf3545d6d8dbec29b0737c5c3eb27640fc16b9  alsa-ucm-conf_1.2.14-1mobian1.dsc
+pin-alsa-ucm-conf-1.2.14-1mobian1    e7bc6493d47b596c3586cfa55a515f7b1e8893b32d695f661927c2ebdbb5582b  alsa-ucm-conf_1.2.14-1mobian1.debian.tar.xz
+pin-alsa-ucm-conf-1.2.14-1mobian1    32e9809f592d92b978aa1032e35293c33b8d0f1ec475f937022c3ee9a3069c21  alsa-ucm-conf_1.2.14.orig.tar.bz2

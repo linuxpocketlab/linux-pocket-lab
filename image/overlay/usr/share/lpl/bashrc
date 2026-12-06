@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Linux Pocket Lab shell settings, sourced at the end of ~/.bashrc (rootfs.yaml adds
+# the line to /etc/skel/.bashrc). Persistent history: a phone is switched off or
+# restarted with its shells open, which never reach their normal exit.
+shopt -s histappend                  # append, don't overwrite (several tmux windows)
+HISTSIZE=100000
+HISTFILESIZE=200000
+# write each command to ~/.bash_history as soon as the next prompt appears
+case ";${PROMPT_COMMAND-};" in
+  *";history -a;"*) ;;
+  *) PROMPT_COMMAND="history -a${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+esac

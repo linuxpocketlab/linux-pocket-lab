@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Linux Pocket Lab: sound test for the browser (ADR 0026). No media files: the audio is
+     a WAV made here, the video a canvas with a WebAudio tone. Open it with
+     `phonectl browser open file:///usr/share/lpl/sound-test.html` and tap a button
+     (browsers play sound only after a tap). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sound test</title>
+<style>
+  body { margin: 0; background: #101010; color: #e0e0e0; font: 16px sans-serif; }
+  button { display: block; width: 100%; height: 30vh; font-size: 22px; border: 0;
+           background: #303030; color: #e0e0e0; border-bottom: 2px solid #101010; }
+  button:active { background: #e07000; color: #101010; }
+  video { display: block; width: 100%; height: 20vh; background: #000; }
+  p { margin: 8px; }
+</style>
+</head>
+<body>
+<button id="audio">▶ Audio: three beeps (&lt;audio&gt;, WAV)</button>
+<button id="video">▶ Video + sound: 3 s (&lt;video&gt;, canvas + tone)</button>
+<video id="screen" playsinline></video>
+<p id="state">Tap a button. Volume: the quick settings slider or the volume keys.</p>
+<script>
+"use strict";
+const state = document.getElementById("state");
+const show = (text) => { state.textContent = text; document.title = "Sound test: " + text; };
+
+// Three 440 Hz beeps of 0.3 s, 16-bit mono 48 kHz, as a WAV file in memory.
+function beeps() {
+  const rate = 48000, seconds = 2, n = rate * seconds;
+  const data = new DataView(new ArrayBuffer(44 + n * 2));
+  const text = (at, s) => [...s].forEach((c, i) => data.setUint8(at + i, c.charCodeAt(0)));
+  text(0, "RIFF"); data.setUint32(4, 36 + n * 2, true); text(8, "WAVEfmt ");
+  data.setUint32(16, 16, true); data.setUint16(20, 1, true); data.setUint16(22, 1, true);
+  data.setUint32(24, rate, true); data.setUint32(28, rate * 2, true);
+  data.setUint16(32, 2, true); data.setUint16(34, 16, true);
+  text(36, "data"); data.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) {
+    const t = i / rate, on = (t % 0.6) < 0.3 && t < 1.8;
+    data.setInt16(44 + i * 2, on ? Math.sin(2 * Math.PI * 440 * t) * 8000 : 0, true);
+  }
+  return URL.createObjectURL(new Blob([data], { type: "audio/wav" }));
+}
+
+document.getElementById("audio").onclick = () => {
+  const audio = new Audio(beeps());
+  audio.onended = () => show("audio: played");
+  audio.play().then(() => show("audio: playing")).catch((e) => show("audio: " + e));
+};
+
+// A moving bar on a canvas, as a video stream, with a 660 Hz tone from WebAudio.
+document.getElementById("video").onclick = () => {
+  const canvas = Object.assign(document.createElement("canvas"), { width: 320, height: 90 });
+  const draw = canvas.getContext("2d"), start = performance.now();
+  const ctx = new AudioContext(), tone = ctx.createOscillator(), gain = ctx.createGain();
+  const out = ctx.createMediaStreamDestination();
+  gain.gain.value = 0.25;
+  tone.frequency.value = 660;
+  tone.connect(gain).connect(out);
+  tone.start();
+  const stream = new MediaStream([...canvas.captureStream(30).getVideoTracks(),
+                                  ...out.stream.getAudioTracks()]);
+  const video = document.getElementById("screen");
+  video.srcObject = stream;
+  (function frame() {
+    const t = (performance.now() - start) / 1000;
+    draw.fillStyle = "#000"; draw.fillRect(0, 0, 320, 90);
+    draw.fillStyle = "#e07000"; draw.fillRect((t * 120) % 320, 20, 40, 50);
+    if (t < 3) { requestAnimationFrame(frame); return; }
+    // let go of everything: an open stream keeps the sound device running (power)
+    tone.stop(); video.pause(); stream.getTracks().forEach((track) => track.stop());
+    video.srcObject = null; ctx.close(); show("video: played");
+  })();
+  video.play().then(() => show("video: playing")).catch((e) => show("video: " + e));
+};
+</script>
+</body>
+</html>

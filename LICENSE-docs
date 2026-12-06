@@ -1,0 +1,12 @@
+Documentation license
+
+The documentation of Linux Pocket Lab, that is everything under docs/ and every
+Markdown file (*.md) in this repository, is licensed under the Creative Commons
+Attribution-ShareAlike 4.0 International license (CC BY-SA 4.0).
+
+SPDX-License-Identifier: CC-BY-SA-4.0
+Full text: https://creativecommons.org/licenses/by-sa/4.0/legalcode
+
+Everything else (code, scripts, the image recipe and config files) is licensed under
+the GNU General Public License, version 3 or (at your option) any later version; see
+LICENSE. Decision: docs/adr/0011-license.md.

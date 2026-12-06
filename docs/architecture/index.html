@@ -1,0 +1,818 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Linux Pocket Lab: 3D architecture map. Content: architecture-data.js; how to update: HOW-TO-UPDATE.md -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linux Pocket Lab — architecture in 3D</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: rgba(16, 21, 29, 0.9); --line: #2a3340; --text: #e6edf3;
+    --muted: #8b96a5; --accent: #f2c037; --radius: 10px;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--text); }
+  #scene { position: fixed; inset: 0; }
+  #scene canvas { display: block; outline: none; }
+  .panel {
+    position: fixed; background: var(--panel); border: 1px solid var(--line);
+    border-radius: var(--radius); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    box-shadow: 0 8px 30px rgba(0,0,0,.35);
+  }
+  button { font: inherit; color: inherit; }
+  code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: .92em;
+    background: rgba(255,255,255,.06); padding: 1px 5px; border-radius: 4px; }
+
+  /* header */
+  #header { top: 12px; left: 12px; padding: 12px 14px; max-width: 340px; }
+  #header h1 { margin: 0; font-size: 16px; letter-spacing: .2px; }
+  #header h1 span { color: var(--accent); }
+  #header .sub { color: var(--muted); font-size: 12px; margin-top: 3px; }
+  #header .stats { font-size: 12px; margin-top: 8px; display: flex; flex-wrap: wrap; gap: 4px 10px; }
+  #views { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .chip-btn { background: rgba(255,255,255,.05); border: 1px solid var(--line); border-radius: 999px;
+    padding: 4px 10px; font-size: 12px; cursor: pointer; }
+  .chip-btn:hover { border-color: #4a5668; background: rgba(255,255,255,.09); }
+  .chip-btn.on { border-color: var(--accent); color: var(--accent); }
+
+  /* index (left) */
+  #index { top: 200px; left: 12px; bottom: 210px; width: 290px; display: flex; flex-direction: column; }
+  #index .head { padding: 10px 12px 8px; border-bottom: 1px solid var(--line); }
+  #search { width: 100%; background: rgba(0,0,0,.3); border: 1px solid var(--line); border-radius: 6px;
+    color: var(--text); padding: 7px 9px; font: inherit; font-size: 13px; }
+  #search:focus { outline: none; border-color: #4a5668; }
+  #list { overflow-y: auto; padding: 6px 6px 10px; font-size: 13px; }
+  #list h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .7px; color: var(--muted);
+    margin: 12px 6px 4px; font-weight: 600; cursor: pointer; }
+  #list h3:hover { color: var(--text); }
+  #list .item { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 5px; cursor: pointer; }
+  #list .item:hover { background: rgba(255,255,255,.06); }
+  #list .item.sel { background: rgba(242,192,55,.14); }
+  #list .item.ghost { color: var(--muted); font-style: italic; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+  .swatch { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+
+  /* controls (bottom-left) */
+  #controls { left: 12px; bottom: 12px; width: 290px; padding: 10px 12px; font-size: 12px; }
+  #controls .row { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
+  #controls label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  #controls input[type=range] { flex: 1; accent-color: var(--accent); }
+  .legend { display: grid; grid-template-columns: 1fr 1fr; gap: 3px 10px; margin-top: 6px; }
+  .legend div { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+  .legend .line { width: 14px; height: 3px; border-radius: 2px; flex: none; }
+  #controls .ttl { color: var(--muted); text-transform: uppercase; letter-spacing: .7px; font-size: 10.5px; margin-top: 8px; }
+
+  /* info (right) */
+  #info { top: 12px; right: 12px; bottom: 12px; width: 380px; padding: 0; display: none; flex-direction: column; }
+  #info.open { display: flex; }
+  #info .top { padding: 14px 16px 10px; border-bottom: 1px solid var(--line); position: relative; }
+  #info .close { position: absolute; top: 10px; right: 10px; background: none; border: 0; color: var(--muted);
+    font-size: 20px; cursor: pointer; line-height: 1; }
+  #info .close:hover { color: var(--text); }
+  #info h2 { margin: 0 26px 8px 0; font-size: 18px; }
+  #info .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; padding: 3px 8px;
+    border-radius: 999px; border: 1px solid var(--line); background: rgba(255,255,255,.04); }
+  #info .body { padding: 12px 16px 18px; overflow-y: auto; font-size: 13.5px; line-height: 1.5; }
+  #info .summary { margin: 0 0 10px; }
+  #info h4 { margin: 16px 0 6px; font-size: 11px; text-transform: uppercase; letter-spacing: .7px; color: var(--muted); }
+  #info ul { margin: 0; padding-left: 18px; }
+  #info li { margin: 3px 0; }
+  #info .files code { display: block; margin: 3px 0; word-break: break-all; background: rgba(255,255,255,.04); padding: 3px 7px; }
+  #info .adr { display: block; margin: 3px 0; font-size: 12.5px; }
+  #info .adr b { color: var(--accent); font-weight: 600; margin-right: 4px; }
+  .conn { display: flex; align-items: baseline; gap: 8px; width: 100%; text-align: left; background: none;
+    border: 0; padding: 4px 6px; border-radius: 5px; cursor: pointer; font-size: 13px; }
+  .conn:hover { background: rgba(255,255,255,.06); }
+  .conn .arrow { color: var(--muted); flex: none; width: 14px; }
+  .conn .lbl { color: var(--muted); font-size: 12px; }
+  .verbs code { display: inline-block; margin: 3px 4px 3px 0; }
+
+  /* hint */
+  #hint { left: 50%; transform: translateX(-50%); bottom: 12px; padding: 7px 14px; font-size: 12px; color: var(--muted);
+    white-space: nowrap; }
+
+  /* 3D labels */
+  .nlabel { font-size: 12px; line-height: 1.2; color: var(--text); background: rgba(13,17,23,.78);
+    padding: 2px 7px; border-radius: 5px; border: 1px solid rgba(255,255,255,.09); white-space: nowrap;
+    pointer-events: auto; cursor: pointer; user-select: none; transition: opacity .15s; display: flex; align-items: center; gap: 5px; }
+  .nlabel .dot { width: 6px; height: 6px; }
+  .nlabel.ghost { font-style: italic; color: var(--muted); border-style: dashed; }
+  .nlabel.dim { opacity: .18; }
+  .nlabel.hover, .nlabel.sel { border-color: var(--accent); }
+  .nlabel.sel { background: rgba(60,48,14,.92); }
+  .llabel { pointer-events: auto; cursor: pointer; text-align: left; padding-left: 10px; user-select: none; }
+  .llabel b { display: block; font-size: 14px; color: var(--text); }
+  .llabel span { font-size: 11px; color: var(--muted); }
+  .llabel:hover b { color: var(--accent); }
+  .zlabel { pointer-events: auto; cursor: pointer; font-size: 14px; font-weight: 600; color: var(--text);
+    background: rgba(13,17,23,.6); padding: 3px 10px; border-radius: 6px; user-select: none; }
+  .zlabel:hover { color: var(--accent); }
+  .elabel { font-size: 10.5px; color: #cfd6df; background: rgba(13,17,23,.85); padding: 1px 6px; border-radius: 4px;
+    white-space: nowrap; pointer-events: none; }
+  .collabel { font: 600 14px ui-monospace, Menlo, monospace; color: #1a1406; background: var(--accent);
+    padding: 3px 10px; border-radius: 6px; pointer-events: auto; cursor: pointer; }
+
+  #nogl { display: none; position: fixed; inset: 0; align-items: center; justify-content: center; color: var(--muted); }
+
+  @media (max-width: 900px) {
+    #index { display: none; }
+    #info { width: auto; left: 12px; top: auto; height: 55%; }
+    #hint { display: none; }
+  }
+</style>
+</head>
+<body>
+<div id="scene"></div>
+<div id="nogl">WebGL isn't available in this browser; the component list on the left still works.</div>
+
+<div id="header" class="panel">
+  <h1>Linux Pocket Lab <span>· architecture</span></h1>
+  <div class="sub" id="snapshot"></div>
+  <div class="stats" id="stats"></div>
+  <div id="views"></div>
+</div>
+
+<div id="index" class="panel">
+  <div class="head"><input id="search" type="search" placeholder="Search components…  ( / )" autocomplete="off"></div>
+  <div id="list"></div>
+</div>
+
+<div id="controls" class="panel">
+  <div class="row"><span style="width:62px">Explode</span><input id="explode" type="range" min="0.45" max="2.2" step="0.05" value="1"></div>
+  <div class="row" style="flex-wrap:wrap; gap:4px 12px">
+    <label><input type="checkbox" id="tg-planned" checked> Planned</label>
+    <label><input type="checkbox" id="tg-flows" checked> All flows</label>
+    <label><input type="checkbox" id="tg-labels" checked> Labels</label>
+    <label><input type="checkbox" id="tg-rotate"> Rotate</label>
+  </div>
+  <div class="ttl">Status (light on each block)</div>
+  <div class="legend" id="lg-status"></div>
+  <div class="ttl">Flows</div>
+  <div class="legend" id="lg-flows"></div>
+</div>
+
+<div id="info" class="panel">
+  <div class="top">
+    <button class="close" id="close" title="Close (Esc)">×</button>
+    <h2 id="i-title"></h2>
+    <div class="chips" id="i-chips"></div>
+  </div>
+  <div class="body" id="i-body"></div>
+</div>
+
+<div id="hint" class="panel">Drag to rotate · scroll to zoom · right-drag to pan · click any block · Esc clears · R resets</div>
+
+<script>
+  // for check.py --render: errors go to body.dataset.error, a built scene sets body.dataset.ready
+  addEventListener('error', (e) => { document.body.dataset.error = e.message || 'script error'; });
+  addEventListener('unhandledrejection', (e) => { document.body.dataset.error = String(e.reason); });
+</script>
+<script src="architecture-data.js"></script>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+
+const D = window.LPL;
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const rich = (s) => esc(s).replace(/`([^`]+)`/g, '<code>$1</code>');
+
+const FLOW = D.FLOWS;
+const LAYER_GROUP = D.zones.stack.layers.map((L) => L.group);
+const SLAB_T = 0.35, NODE_W = 3.8, NODE_H = 0.9, NODE_D = 1.8;
+
+// ─── header, legend ───────────────────────────────────────────────
+$('#snapshot').textContent = `Snapshot ${D.snapshot.date} · ${D.snapshot.label} · ${D.snapshot.commit}`;
+{
+  const counts = {};
+  D.nodes.forEach((n) => { if (n.kind !== 'person') counts[n.status] = (counts[n.status] || 0) + 1; });
+  counts[D.phonectl.status] = (counts[D.phonectl.status] || 0) + 1;
+  $('#stats').innerHTML = Object.entries(D.STATUS_INFO).map(([k, v]) =>
+    `<span><span class="dot" style="display:inline-block;background:${v.color}"></span> ${counts[k] || 0} ${esc(v.label.charAt(0).toLowerCase() + v.label.slice(1))}</span>`).join('');
+  $('#lg-status').innerHTML = Object.values(D.STATUS_INFO).map((v) =>
+    `<div><span class="dot" style="background:${v.color}"></span>${esc(v.label)}</div>`).join('');
+  $('#lg-flows').innerHTML = Object.values(FLOW).map((v) =>
+    `<div><span class="line" style="background:${v.color}"></span>${esc(v.label)}</div>`).join('');
+}
+
+// ─── renderer, scene ──────────────────────────────────────────────
+const host = $('#scene');
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+} catch (e) {
+  $('#nogl').style.display = 'flex';
+}
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#0d1117');
+scene.fog = new THREE.Fog('#0d1117', 110, 230);
+const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 600);
+const labels = new CSS2DRenderer();
+labels.domElement.style.position = 'absolute';
+labels.domElement.style.top = '0';
+labels.domElement.style.pointerEvents = 'none';
+if (renderer) {
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  host.appendChild(renderer.domElement);
+}
+host.appendChild(labels.domElement);
+
+const controls = new OrbitControls(camera, renderer ? renderer.domElement : labels.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.minDistance = 5;
+controls.maxDistance = 170;
+controls.maxPolarAngle = Math.PI * 0.88;
+controls.autoRotateSpeed = 0.6;
+
+scene.add(new THREE.HemisphereLight(0xc8d8ff, 0x1a1f28, 1.1));
+const sun = new THREE.DirectionalLight(0xffffff, 1.4); sun.position.set(25, 50, 30); scene.add(sun);
+const fill = new THREE.DirectionalLight(0x9db4ff, 0.45); fill.position.set(-40, 20, -25); scene.add(fill);
+const grid = new THREE.GridHelper(200, 100, 0x1e2a3a, 0x141b25); grid.position.y = -1.6; scene.add(grid);
+
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  camera.aspect = w / h; camera.updateProjectionMatrix();
+  if (renderer) renderer.setSize(w, h);
+  labels.setSize(w, h);
+}
+addEventListener('resize', resize); resize();
+
+// ─── registries ───────────────────────────────────────────────────
+const pickables = [];     // meshes with userData.pick
+const nodes = new Map();  // id → { data, obj, mats, label, pos, h }
+const slabs = [];         // { kind, key, mesh, edges, label, w, d }
+const edgeObjs = [];      // { from, to, label, kind, line, mat, curve, elabel }
+const adj = new Map();    // id → [{ edge, other, dir }]
+const stackZ = D.zones.stack;
+let explode = 1;
+
+const layerY = (i) => stackZ.origin[1] + i * stackZ.gap * explode;
+
+function makeLabel(html, cls, onClick) {
+  const el = document.createElement('div');
+  el.className = cls; el.innerHTML = html;
+  if (onClick) el.addEventListener('pointerdown', (e) => { e.stopPropagation(); }, true);
+  if (onClick) el.addEventListener('click', (e) => { e.stopPropagation(); onClick(); });
+  return new CSS2DObject(el);
+}
+
+// ─── platforms ────────────────────────────────────────────────────
+function makeSlab(w, d, color, pick) {
+  const g = new THREE.Group();
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, SLAB_T, d),
+    new THREE.MeshStandardMaterial({ color, transparent: true, opacity: 0.13, depthWrite: false, roughness: 0.9, side: THREE.DoubleSide }));
+  mesh.userData.pick = pick;
+  pickables.push(mesh);
+  const edges = new THREE.LineSegments(new THREE.EdgesGeometry(mesh.geometry),
+    new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.55 }));
+  g.add(mesh, edges);
+  scene.add(g);
+  return { g, mesh, edges };
+}
+
+stackZ.layers.forEach((L, i) => {
+  const color = D.GROUPS[LAYER_GROUP[i]].color;
+  const s = makeSlab(stackZ.size[0], stackZ.size[1], color, { type: 'layer', index: i });
+  const label = makeLabel(`<b>${esc(L.id)} · ${esc(L.title)}</b><span>${esc(L.sub)}</span>`, 'llabel', () => selectLayer(i));
+  label.center.set(0, 0.5);
+  scene.add(label);
+  slabs.push({ kind: 'layer', key: i, ...s, label });
+});
+const stackTitle = makeLabel(esc(stackZ.title), 'zlabel', () => fly(D.views.stack));
+scene.add(stackTitle);
+
+for (const [key, z] of Object.entries(D.zones)) {
+  if (key === 'stack') continue;
+  const color = D.GROUPS[z.group].color;
+  const s = makeSlab(z.size[0], z.size[1], color, { type: 'zone', id: key });
+  s.g.position.set(...z.origin);
+  const label = makeLabel(esc(z.title), 'zlabel', () => selectZone(key));
+  label.position.set(z.origin[0], z.origin[1] - 0.2, z.origin[2] + z.size[1] / 2 + 0.9);
+  label.center.set(0.5, 0);
+  scene.add(label);
+  slabs.push({ kind: 'zone', key, ...s, label });
+}
+
+// ─── nodes ────────────────────────────────────────────────────────
+function nodeMaterial(color, ghost) {
+  return new THREE.MeshStandardMaterial({
+    color, roughness: 0.5, metalness: 0.08, emissive: color, emissiveIntensity: ghost ? 0.05 : 0.1,
+    transparent: true, opacity: ghost ? 0.16 : 1, depthWrite: !ghost,
+  });
+}
+
+for (const n of D.nodes) {
+  const color = D.GROUPS[n.group].color;
+  const st = D.STATUS_INFO[n.status];
+  const g = new THREE.Group();
+  const mats = [];
+  let h;
+  if (n.kind === 'person') {
+    h = 2.0;
+    const m = nodeMaterial(color, false); mats.push(m);
+    const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.42, 0.75, 6, 16), m);
+    body.position.y = -0.25;
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.36, 20, 14), m);
+    head.position.y = 0.68;
+    const ringM = new THREE.MeshBasicMaterial({ color: st.color, transparent: true, opacity: 0.9 });
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.75, 0.05, 8, 40), ringM);
+    ring.rotation.x = Math.PI / 2; ring.position.y = -h / 2 + 0.05;
+    mats.push(ringM);
+    for (const part of [body, head]) { part.userData.pick = { type: 'node', id: n.id }; pickables.push(part); }
+    g.add(body, head, ring);
+  } else {
+    const w = n.w || NODE_W; h = n.h || NODE_H; const d = n.d || NODE_D;
+    const m = nodeMaterial(color, n.ghost); mats.push(m);
+    const box = new THREE.Mesh(new RoundedBoxGeometry(w, h, d, 3, 0.16), m);
+    box.userData.pick = { type: 'node', id: n.id };
+    pickables.push(box);
+    g.add(box);
+    if (n.ghost) {
+      const lm = new THREE.LineDashedMaterial({ color, dashSize: 0.25, gapSize: 0.18, transparent: true, opacity: 0.85 });
+      const outline = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(w, h, d)), lm);
+      outline.computeLineDistances();
+      g.add(outline); mats.push(lm);
+    }
+    const ledM = new THREE.MeshBasicMaterial({ color: st.color, transparent: true });
+    const led = new THREE.Mesh(new THREE.SphereGeometry(0.17, 14, 10), ledM);
+    led.position.set(-w / 2 + 0.42, h / 2 + 0.02, d / 2 - 0.42);
+    g.add(led); mats.push(ledM);
+  }
+  scene.add(g);
+  const label = makeLabel(`<span class="dot" style="background:${st.color}"></span>${esc(n.title)}`,
+    'nlabel' + (n.ghost ? ' ghost' : ''), () => selectNode(n.id, true));
+  label.center.set(0.5, 1);
+  scene.add(label);
+  nodes.set(n.id, { data: n, obj: g, mats, label, pos: new THREE.Vector3(), h });
+}
+
+// phonectl column + verb rings
+const PC = D.phonectl;
+const pcMat = new THREE.MeshStandardMaterial({ color: '#f2c037', emissive: '#f2c037', emissiveIntensity: 0.35, roughness: 0.35, metalness: 0.3 });
+const pcCol = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.5, 1, 32), pcMat);
+pcCol.userData.pick = { type: 'node', id: 'phonectl' };
+pickables.push(pcCol); scene.add(pcCol);
+const pcRings = [];
+for (const [layer, info] of Object.entries(PC.rings)) {
+  const m = new THREE.MeshStandardMaterial({ color: '#f2c037', emissive: '#f2c037', emissiveIntensity: 0.25, transparent: true, opacity: 0.9 });
+  const r = new THREE.Mesh(new THREE.TorusGeometry(1.05, 0.13, 12, 48), m);
+  r.rotation.x = Math.PI / 2;
+  r.userData.pick = { type: 'ring', layer: +layer };
+  pickables.push(r); scene.add(r);
+  pcRings.push({ layer: +layer, mesh: r, mat: m, info });
+}
+const pcLabel = makeLabel('phonectl', 'collabel', () => selectNode('phonectl', true));
+pcLabel.center.set(0.5, 1);
+scene.add(pcLabel);
+nodes.set('phonectl', { data: { ...PC, title: 'phonectl', zone: 'stack' }, obj: pcCol, mats: [pcMat], label: pcLabel, pos: new THREE.Vector3(), h: 1 });
+
+// ─── edges ────────────────────────────────────────────────────────
+const particleGeo = new THREE.SphereGeometry(0.13, 10, 8);
+const particles = [];
+for (const [from, to, label, kind] of D.edges) {
+  if (!nodes.has(from) || !nodes.has(to)) { console.warn('edge with unknown node', from, to); continue; }
+  const mat = new THREE.LineBasicMaterial({ color: FLOW[kind].color, transparent: true, opacity: 0.25 });
+  const line = new THREE.Line(new THREE.BufferGeometry(), mat);
+  scene.add(line);
+  const el = makeLabel(esc(label), 'elabel');
+  el.visible = false; scene.add(el);
+  const e = { from, to, label, kind, line, mat, curve: null, elabel: el };
+  edgeObjs.push(e);
+  for (const [a, b, dir] of [[from, to, 'out'], [to, from, 'in']]) {
+    if (!adj.has(a)) adj.set(a, []);
+    adj.get(a).push({ edge: e, other: b, dir });
+  }
+}
+
+// ─── layout (explode slider) ──────────────────────────────────────
+const pcRange = () => [layerY(PC.from) - 0.4, layerY(PC.to) + 1.8];
+
+function endPoint(id, toward) {
+  if (id === 'phonectl') {
+    const [a, b] = pcRange();
+    return new THREE.Vector3(PC.at[0], THREE.MathUtils.clamp(toward.y, a + 0.6, b - 0.4), PC.at[1]);
+  }
+  return nodes.get(id).pos.clone();
+}
+
+function layout() {
+  const [W, Dp] = stackZ.size;
+  slabs.forEach((s) => {
+    if (s.kind !== 'layer') return;
+    const y = layerY(s.key);
+    s.g.position.set(stackZ.origin[0], y, stackZ.origin[2]);
+    s.label.position.set(stackZ.origin[0] + W / 2 + 0.4, y, stackZ.origin[2] + Dp / 2);
+  });
+  stackTitle.position.set(0, layerY(6) + 4.2, 0);
+  stackTitle.center.set(0.5, 1);
+
+  for (const [id, N] of nodes) {
+    if (id === 'phonectl') continue;
+    const n = N.data, z = D.zones[n.zone];
+    const baseY = n.zone === 'stack' ? layerY(n.layer) : z.origin[1];
+    N.pos.set(z.origin[0] + n.at[0], baseY + SLAB_T / 2 + N.h / 2 + 0.02, z.origin[2] + n.at[1]);
+    N.obj.position.copy(N.pos);
+    N.label.position.set(N.pos.x, N.pos.y + N.h / 2 + 0.95, N.pos.z);
+  }
+
+  const [a, b] = pcRange();
+  pcCol.scale.y = b - a;
+  pcCol.position.set(PC.at[0], (a + b) / 2, PC.at[1]);
+  nodes.get('phonectl').pos.set(PC.at[0], (a + b) / 2, PC.at[1]);
+  pcLabel.position.set(PC.at[0], b + 1.3, PC.at[1]);
+  pcRings.forEach((r) => r.mesh.position.set(PC.at[0], layerY(r.layer) + 0.75, PC.at[1]));
+
+  for (const e of edgeObjs) {
+    const pa = nodes.get(e.from).pos, pb = nodes.get(e.to).pos;
+    const p1 = endPoint(e.from, pb), p2 = endPoint(e.to, p1);
+    const flat = Math.hypot(p2.x - p1.x, p2.z - p1.z);
+    const mid = p1.clone().add(p2).multiplyScalar(0.5);
+    mid.y += 0.9 + flat * 0.16;
+    e.curve = new THREE.QuadraticBezierCurve3(p1, mid, p2);
+    e.line.geometry.setFromPoints(e.curve.getPoints(48));
+    e.elabel.position.copy(e.curve.getPoint(0.5));
+  }
+}
+layout();
+
+// ─── visibility & highlight ───────────────────────────────────────
+let selected = null;      // { type, id | index | key }
+let hovered = null;       // node id
+let searchHits = null;    // Set of ids or null
+const opts = { planned: true, flows: true, labels: true };
+
+const isHiddenNode = (id) => !opts.planned && id !== 'phonectl' && nodes.get(id).data.ghost;
+
+function focusSet() {
+  // ids to emphasize, or null = everything normal
+  if (selected?.type === 'node') {
+    const s = new Set([selected.id]);
+    (adj.get(selected.id) || []).forEach((a) => s.add(a.other));
+    return s;
+  }
+  if (selected?.type === 'ring') {
+    const s = new Set(['phonectl']);
+    (adj.get('phonectl') || []).forEach((a) => {
+      const o = nodes.get(a.other).data;
+      if (o.zone === 'stack' && o.layer === selected.layer) s.add(a.other);
+    });
+    return s;
+  }
+  if (selected?.type === 'layer') return new Set(D.nodes.filter((n) => n.zone === 'stack' && n.layer === selected.index).map((n) => n.id));
+  if (selected?.type === 'zone') return new Set(D.nodes.filter((n) => n.zone === selected.id).map((n) => n.id));
+  if (searchHits) return searchHits;
+  return null;
+}
+
+function refresh() {
+  const F = focusSet();
+  const showEdgeLabels = selected?.type === 'node' || selected?.type === 'ring';
+  for (const [id, N] of nodes) {
+    const hidden = isHiddenNode(id);
+    N.obj.visible = !hidden;
+    N.label.visible = !hidden && (opts.labels || (F && F.has(id)));
+    const dim = F && !F.has(id);
+    const ghost = N.data.ghost;
+    N.mats.forEach((m, i) => {
+      const base = ghost ? (i === 0 ? 0.16 : 0.85) : 1;
+      m.opacity = dim ? base * 0.14 : base;
+      if (m.emissiveIntensity !== undefined && i === 0 && id !== 'phonectl') m.emissiveIntensity = id === hovered || (selected?.type === 'node' && selected.id === id) ? 0.42 : (ghost ? 0.05 : 0.1);
+    });
+    const el = N.label.element;
+    el.classList.toggle('dim', !!dim);
+    el.classList.toggle('hover', id === hovered);
+    el.classList.toggle('sel', selected?.type === 'node' && selected.id === id);
+  }
+  pcRings.forEach((r) => {
+    const on = selected?.type === 'ring' && selected.layer === r.layer;
+    r.mat.emissiveIntensity = on ? 0.9 : 0.25;
+    r.mat.opacity = F && !F.has('phonectl') ? 0.15 : 0.9;
+  });
+  pcMat.emissiveIntensity = hovered === 'phonectl' || (selected?.type === 'node' && selected.id === 'phonectl') ? 0.7 : 0.35;
+
+  particles.forEach((p) => { scene.remove(p.mesh); p.mesh.material.dispose(); });
+  particles.length = 0;
+  for (const e of edgeObjs) {
+    const hidden = isHiddenNode(e.from) || isHiddenNode(e.to);
+    let hot = false;
+    if (selected?.type === 'node') hot = e.from === selected.id || e.to === selected.id;
+    else if (selected?.type === 'ring') hot = (e.from === 'phonectl' || e.to === 'phonectl') && F.has(e.from) && F.has(e.to);
+    else if (F) hot = F.has(e.from) && F.has(e.to);
+    if (!hot && hovered) hot = e.from === hovered || e.to === hovered;
+    e.line.visible = !hidden && (hot || opts.flows);
+    e.mat.opacity = hot ? 0.95 : (F ? 0.05 : 0.25);
+    e.elabel.visible = !hidden && hot && showEdgeLabels;
+    if (hot && !hidden) {
+      for (let k = 0; k < 3; k++) {
+        const mesh = new THREE.Mesh(particleGeo, new THREE.MeshBasicMaterial({ color: FLOW[e.kind].color }));
+        scene.add(mesh);
+        particles.push({ mesh, e, off: k / 3 });
+      }
+    }
+  }
+  slabs.forEach((s) => {
+    const on = (selected?.type === 'layer' && s.kind === 'layer' && s.key === selected.index) ||
+               (selected?.type === 'zone' && s.kind === 'zone' && s.key === selected.id);
+    s.mesh.material.opacity = on ? 0.3 : 0.13;
+    s.edges.material.opacity = on ? 1 : 0.55;
+  });
+  document.querySelectorAll('#list .item').forEach((it) =>
+    it.classList.toggle('sel', selected?.type === 'node' && it.dataset.id === selected.id));
+}
+
+// ─── camera flights ───────────────────────────────────────────────
+let flight = null;
+function fly(view) {
+  flight = { t0: performance.now(), dur: 900,
+    p0: camera.position.clone(), t0v: controls.target.clone(),
+    p1: new THREE.Vector3(...view.pos), t1: new THREE.Vector3(...view.target) };
+}
+function flyTo(target, dist = 21) {
+  const dir = camera.position.clone().sub(controls.target).normalize();
+  if (dir.y < 0.6) { dir.y = 0.6; dir.normalize(); }
+  const pos = target.clone().add(dir.multiplyScalar(dist));
+  fly({ pos: pos.toArray(), target: target.toArray() });
+}
+controls.addEventListener('start', () => { flight = null; });
+
+// ─── info panel ───────────────────────────────────────────────────
+const panel = $('#info');
+function where(n) {
+  if (n.zone === 'stack') {
+    const L = stackZ.layers[n.layer];
+    return n.id === 'phonectl' ? `Stack · L${PC.from}–L${PC.to}` : `${L.id} · ${L.title}`;
+  }
+  return D.zones[n.zone].title;
+}
+function chipsFor(n) {
+  const st = D.STATUS_INFO[n.status], gr = D.GROUPS[n.group];
+  return `<span class="chip"><span class="dot" style="background:${st.color}"></span>${esc(st.label)}</span>
+          <span class="chip"><span class="swatch" style="background:${gr.color}"></span>${esc(gr.label)}</span>
+          <span class="chip">${esc(where(n))}</span>`;
+}
+function adrList(adrs) {
+  if (!adrs?.length) return '';
+  return `<h4>Decisions</h4>` + adrs.map((a) => `<span class="adr"><b>ADR ${a}</b>${esc(D.ADRS[a] || '')}</span>`).join('');
+}
+function filesList(files) {
+  if (!files?.length) return '';
+  return `<h4>Files in the repo</h4><div class="files">${files.map((f) => `<code>${esc(f)}</code>`).join('')}</div>`;
+}
+function connList(id) {
+  const list = (adj.get(id) || []).filter((a) => !isHiddenNode(a.other));
+  if (!list.length) return '';
+  const row = (a) => `<button class="conn" data-go="${esc(a.other)}"><span class="arrow">${a.dir === 'out' ? '→' : '←'}</span>
+      <span><span class="dot" style="display:inline-block;background:${FLOW[a.edge.kind].color};margin-right:6px"></span>${esc(nodes.get(a.other).data.title)}
+      <span class="lbl">· ${esc(a.edge.label)}</span></span></button>`;
+  const out = list.filter((a) => a.dir === 'out'), inn = list.filter((a) => a.dir === 'in');
+  return (out.length ? `<h4>Feeds / acts on</h4>${out.map(row).join('')}` : '') +
+         (inn.length ? `<h4>Used by / comes from</h4>${inn.map(row).join('')}` : '');
+}
+function nodeButtons(list) {
+  return list.map((n) => `<button class="conn" data-go="${esc(n.id)}"><span class="arrow"><span class="dot" style="display:inline-block;background:${D.STATUS_INFO[n.status].color}"></span></span>
+      <span>${esc(n.title)} <span class="lbl">· ${esc(n.summary.split('. ')[0].slice(0, 70))}</span></span></button>`).join('');
+}
+function openPanel(title, chips, body) {
+  $('#i-title').textContent = title;
+  $('#i-chips').innerHTML = chips;
+  $('#i-body').innerHTML = body;
+  $('#i-body').scrollTop = 0;
+  panel.classList.add('open');
+  panel.querySelectorAll('[data-go]').forEach((b) => b.addEventListener('click', () => selectNode(b.dataset.go, true)));
+}
+
+function selectNode(id, doFly) {
+  const N = nodes.get(id); if (!N) return;
+  const n = N.data;
+  selected = { type: 'node', id };
+  let extra = '';
+  if (id === 'phonectl') {
+    extra = '<h4>Verbs by layer</h4>' + Object.entries(PC.rings).reverse().map(([l, r]) =>
+      `<div style="margin:6px 0"><b style="font-size:12.5px">${esc(stackZ.layers[l].id)} · ${esc(r.title)}</b><div class="verbs">${r.verbs.map((v) => `<code>${esc(v)}</code>`).join('')}</div></div>`).join('');
+  }
+  openPanel(n.title, chipsFor(n),
+    `<p class="summary">${rich(n.summary)}</p>` +
+    (n.details?.length ? `<ul>${n.details.map((d) => `<li>${rich(d)}</li>`).join('')}</ul>` : '') +
+    extra + connList(id) + filesList(n.files) + adrList(n.adrs));
+  refresh();
+  if (doFly) flyTo(id === 'phonectl' ? new THREE.Vector3(PC.at[0], layerY(4), PC.at[1]) : N.pos, id === 'phonectl' ? 28 : 21);
+  history.replaceState(null, '', '#' + id);
+}
+
+function selectRing(layer) {
+  const r = PC.rings[layer], L = stackZ.layers[layer];
+  selected = { type: 'ring', layer };
+  openPanel(`phonectl · ${r.title}`,
+    `<span class="chip"><span class="swatch" style="background:#f2c037"></span>Control point</span><span class="chip">${esc(L.id)} · ${esc(L.title)}</span>`,
+    `<p class="summary">The verbs phonectl offers on the <b>${esc(L.title)}</b> layer. Buttons, key bindings, hooks and agents call these; there's no other way in.</p>
+     <div class="verbs">${r.verbs.map((v) => `<code>phonectl ${esc(v)}</code>`).join('')}</div>
+     <h4>&nbsp;</h4><button class="conn" data-go="phonectl"><span class="arrow">↑</span><span>All of phonectl</span></button>`);
+  refresh();
+  flyTo(new THREE.Vector3(PC.at[0], layerY(layer) + 0.75, PC.at[1]), 15);
+  history.replaceState(null, '', '#ring-' + layer);
+}
+
+function selectLayer(i) {
+  const L = stackZ.layers[i];
+  selected = { type: 'layer', index: i };
+  const list = D.nodes.filter((n) => n.zone === 'stack' && n.layer === i && !isHiddenNode(n.id));
+  const ring = PC.rings[i] ? `<h4>phonectl on this layer</h4><div class="verbs">${PC.rings[i].verbs.map((v) => `<code>${esc(v)}</code>`).join('')}</div>` : '';
+  openPanel(`${L.id} · ${L.title}`,
+    `<span class="chip"><span class="swatch" style="background:${D.GROUPS[LAYER_GROUP[i]].color}"></span>Layer ${i} of the phone stack</span>`,
+    `<p class="summary">${esc(L.sub)}.</p><h4>Components</h4>${nodeButtons(list)}${ring}`);
+  refresh();
+  flyTo(new THREE.Vector3(0, layerY(i), 0), 30);
+  history.replaceState(null, '', '#' + L.id);
+}
+
+function selectZone(key) {
+  const z = D.zones[key];
+  selected = { type: 'zone', id: key };
+  const list = D.nodes.filter((n) => n.zone === key);
+  openPanel(z.title, `<span class="chip">Platform</span>`, `<p class="summary">${rich(z.summary || '')}</p><h4>Components</h4>${nodeButtons(list)}`);
+  refresh();
+  flyTo(new THREE.Vector3(...z.origin), key === 'laptop' ? 30 : 22);
+  history.replaceState(null, '', '#zone-' + key);
+}
+
+function clearSelection() {
+  selected = null;
+  panel.classList.remove('open');
+  history.replaceState(null, '', location.pathname + location.search);
+  refresh();
+}
+$('#close').addEventListener('click', clearSelection);
+
+// ─── index list + search ──────────────────────────────────────────
+function buildList() {
+  const groups = [];
+  groups.push({ title: 'Control point', act: () => selectNode('phonectl', true), items: [{ id: 'phonectl', title: 'phonectl', status: 'on-phone' }] });
+  for (let i = stackZ.layers.length - 1; i >= 0; i--) {
+    const L = stackZ.layers[i];
+    groups.push({ title: `${L.id} · ${L.title}`, act: () => selectLayer(i), items: D.nodes.filter((n) => n.zone === 'stack' && n.layer === i) });
+  }
+  for (const key of Object.keys(D.zones).filter((k) => k !== 'stack')) {
+    groups.push({ title: D.zones[key].title, act: () => selectZone(key), items: D.nodes.filter((n) => n.zone === key) });
+  }
+  const list = $('#list');
+  list.innerHTML = '';
+  for (const g of groups) {
+    const h = document.createElement('h3'); h.textContent = g.title; h.addEventListener('click', g.act);
+    list.appendChild(h);
+    for (const n of g.items) {
+      const it = document.createElement('div');
+      it.className = 'item' + (n.ghost ? ' ghost' : '');
+      it.dataset.id = n.id;
+      it.dataset.text = (n.title + ' ' + (n.summary || '') + ' ' + (n.files || []).join(' ')).toLowerCase();
+      it.innerHTML = `<span class="dot" style="background:${D.STATUS_INFO[n.status].color}"></span>${esc(n.title)}`;
+      it.addEventListener('click', () => selectNode(n.id, true));
+      it.addEventListener('mouseenter', () => { hovered = n.id; refresh(); });
+      it.addEventListener('mouseleave', () => { hovered = null; refresh(); });
+      list.appendChild(it);
+    }
+  }
+}
+buildList();
+
+$('#search').addEventListener('input', (e) => {
+  const q = e.target.value.trim().toLowerCase();
+  const hits = new Set();
+  document.querySelectorAll('#list .item').forEach((it) => {
+    const m = !q || it.dataset.text.includes(q);
+    it.style.display = m ? '' : 'none';
+    if (q && m) hits.add(it.dataset.id);
+  });
+  document.querySelectorAll('#list h3').forEach((h) => {
+    let el = h.nextElementSibling, any = false;
+    while (el && el.tagName !== 'H3') { if (el.style.display !== 'none') any = true; el = el.nextElementSibling; }
+    h.style.display = any ? '' : 'none';
+  });
+  searchHits = q ? hits : null;
+  if (q && selected) { selected = null; panel.classList.remove('open'); }
+  refresh();
+});
+$('#search').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && searchHits?.size) selectNode([...searchHits][0], true);
+});
+
+// ─── views, toggles ───────────────────────────────────────────────
+for (const [key, v] of Object.entries(D.views)) {
+  const b = document.createElement('button');
+  b.className = 'chip-btn'; b.textContent = v.label;
+  b.addEventListener('click', () => fly(v));
+  $('#views').appendChild(b);
+}
+$('#explode').addEventListener('input', (e) => { explode = +e.target.value; layout(); refresh(); });
+$('#tg-planned').addEventListener('change', (e) => { opts.planned = e.target.checked; refresh(); });
+$('#tg-flows').addEventListener('change', (e) => { opts.flows = e.target.checked; refresh(); });
+$('#tg-labels').addEventListener('change', (e) => { opts.labels = e.target.checked; refresh(); updateLabelSizes(); });
+$('#tg-rotate').addEventListener('change', (e) => { controls.autoRotate = e.target.checked; });
+
+addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT') { if (e.key === 'Escape') e.target.blur(); return; }
+  if (e.key === 'Escape') clearSelection();
+  else if (e.key === '/') { e.preventDefault(); $('#search').focus(); }
+  else if (e.key === 'r' || e.key === 'R') fly(D.views.overview);
+});
+
+// ─── picking ──────────────────────────────────────────────────────
+const ray = new THREE.Raycaster();
+const ptr = new THREE.Vector2();
+function pick(ev) {
+  const r = renderer.domElement.getBoundingClientRect();
+  ptr.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
+  ray.setFromCamera(ptr, camera);
+  const hits = ray.intersectObjects(pickables.filter((m) => {
+    let o = m; while (o) { if (!o.visible) return false; o = o.parent; } return true;
+  }), false);
+  const solid = hits.find((h) => !['layer', 'zone'].includes(h.object.userData.pick.type));
+  return (solid || hits[0])?.object.userData.pick || null;
+}
+if (renderer) {
+  const cv = renderer.domElement;
+  let down = null;
+  cv.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY }; });
+  cv.addEventListener('pointermove', (e) => {
+    if (e.buttons) return;
+    const p = pick(e);
+    const id = p?.type === 'node' ? p.id : null;
+    cv.style.cursor = p ? 'pointer' : 'grab';
+    if (id !== hovered) { hovered = id; refresh(); }
+  });
+  cv.addEventListener('pointerup', (e) => {
+    if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 5) return;
+    const p = pick(e);
+    if (!p) return clearSelection();
+    if (p.type === 'node') selectNode(p.id, true);
+    else if (p.type === 'ring') selectRing(p.layer);
+    else if (p.type === 'layer') selectLayer(p.index);
+    else if (p.type === 'zone') selectZone(p.id);
+  });
+}
+
+// ─── label sizing by distance ─────────────────────────────────────
+function updateLabelSizes() {
+  const F = focusSet();
+  for (const [id, N] of nodes) {
+    if (id === 'phonectl') continue;
+    const d = camera.position.distanceTo(N.label.position);
+    let size = Math.min(13, 13 * 46 / d);
+    const related = F && F.has(id);
+    if (related || id === hovered) size = Math.max(size, 11);
+    const el = N.label.element;
+    el.style.fontSize = size.toFixed(1) + 'px';
+    if (opts.labels && !related && size < 6.5) el.style.visibility = 'hidden';
+    else el.style.visibility = '';
+  }
+}
+controls.addEventListener('change', updateLabelSizes);
+
+// ─── start ────────────────────────────────────────────────────────
+const ov = D.views.overview;
+camera.position.set(ov.pos[0] + 25, ov.pos[1] + 18, ov.pos[2] + 30);
+controls.target.set(...ov.target);
+fly(ov);
+refresh();
+
+const hash = decodeURIComponent(location.hash.slice(1));
+if (hash) {
+  if (nodes.has(hash)) selectNode(hash, true);
+  else if (/^L\d$/.test(hash)) selectLayer(+hash.slice(1));
+  else if (hash.startsWith('ring-')) selectRing(+hash.slice(5));
+  else if (hash.startsWith('zone-') && D.zones[hash.slice(5)]) selectZone(hash.slice(5));
+}
+
+const ease = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+function tick(now) {
+  if (flight) {
+    const t = Math.min(1, (now - flight.t0) / flight.dur), k = ease(t);
+    camera.position.lerpVectors(flight.p0, flight.p1, k);
+    controls.target.lerpVectors(flight.t0v, flight.t1, k);
+    if (t >= 1) flight = null;
+    updateLabelSizes();
+  }
+  const s = now / 1000;
+  for (const p of particles) p.mesh.position.copy(p.e.curve.getPoint((s * 0.35 + p.off) % 1));
+  pcRings.forEach((r, i) => { r.mesh.rotation.z = s * 0.4 + i; });
+  controls.update();
+  if (renderer) renderer.render(scene, camera);
+  labels.render(scene, camera);
+  if (!document.body.dataset.ready) document.body.dataset.ready = String(nodes.size);
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

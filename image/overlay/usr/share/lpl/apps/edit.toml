@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name = "edit"
+title = "Text editor"
+glyph = "e"
+command = "nano"
+type = "tui"
+desk_ok = true

@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Example hook: log the event. $1 = output name. Read with: journalctl -t lpl-hook
+logger -t lpl-hook "on-display-connect $1"

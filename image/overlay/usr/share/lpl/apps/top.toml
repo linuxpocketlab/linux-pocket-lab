@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name = "top"
+title = "System monitor"
+glyph = "%"
+command = "htop"
+type = "tui"
+desk_ok = true

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# PAM service of the Linux Pocket Lab lock screen (/usr/share/lpl/lock.py, ADR 0012).
+# Authentication only: the PIN is the user's login password (pam_unix via common-auth).
+#
+# pam_faillock keeps the failed attempts in a tally file, so they survive a locker
+# restart; lock.py reads it to compute its growing delay (deny=0: no PAM lockout of
+# its own). Order matters: common-auth ends the stack at pam_deny on a wrong PIN, so
+# the attempt is counted *before* the check (also when the locker dies mid-check)
+# and the tally is cleared after a successful one. The directory belongs to the user
+# (lock.py runs unprivileged); keep dir= in sync with FAILLOCK_DIR in lock.py.
+auth  optional  pam_faillock.so authfail deny=0 fail_interval=86400 dir=/var/lib/lpl/faillock
+@include common-auth
+auth  required  pam_faillock.so authsucc deny=0 fail_interval=86400 dir=/var/lib/lpl/faillock

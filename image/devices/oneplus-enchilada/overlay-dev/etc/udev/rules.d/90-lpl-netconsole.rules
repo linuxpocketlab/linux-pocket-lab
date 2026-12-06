@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Dev images only: when the USB network interface appears, switch netconsole on if
+# /etc/lpl/device.conf says so (lpl-netconsole.service; does nothing while it's off).
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="usb0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="lpl-netconsole.service"

@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# OnePlus 6: our DTB properties (USB 2 LPM off, /usr/share/lpl/dtb-quirks.py) go into the
+# kernel package's DTB at every kernel install, before Mobian's zz-qcom-bootimg (run next,
+# run-parts' order) packs that DTB into boot.img. Without this an upgrade brings back the
+# plain DTB and with it the USB network drops (ADR 0013 note, 2026-12-04).
+# Never fails the install: without zz-qcom-bootimg a same-version kernel upgrade would boot
+# the old kernel with the new modules. A missing property is only a warning here;
+# bootimg.sh (image build) and check-oneplus6 fail on it.
+VERSION="${1:-}"
+[ -n "$VERSION" ] || exit 0
+DTB="/usr/lib/linux-image-$VERSION/qcom/sdm845-oneplus-enchilada.dtb"
+[ -f "$DTB" ] || { echo "W: lpl: $DTB missing, DTB not patched" >&2; exit 0; }
+python3 /usr/share/lpl/dtb-quirks.py "$DTB" ||
+  echo "W: lpl: DTB not patched: USB 2 LPM stays on, the USB network may drop" >&2
+exit 0

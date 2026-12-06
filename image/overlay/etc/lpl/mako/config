@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Linux Pocket Lab mako defaults. The sway config starts mako with this file, on the
+# built-in screen (--output $internal). Sizes are logical pixels (a phone at scale 2.5
+# is ~432 px wide). Tap (or click) a notification to dismiss it.
+font=DejaVu Sans 10
+width=400
+height=200
+anchor=top-center
+margin=8
+padding=10
+border-size=2
+border-radius=6
+background-color=#202020f0
+text-color=#e0e0e0
+border-color=#4a90d9
+max-visible=3
+default-timeout=10000
+on-button-left=dismiss
+on-touch=dismiss
+
+[urgency=low]
+border-color=#606060
+default-timeout=5000
+
+[urgency=critical]
+border-color=#d94a4a
+default-timeout=0
+
+# The modem's notices (phonectl sms watch) stay until tapped: they arrive while the
+# screen is dark, and say nothing about the message.
+[summary="New SMS"]
+default-timeout=0
+
+[summary="SIM locked"]
+default-timeout=0
+
+# "2 stored SMS": the watcher's first run
+[summary~="^[0-9]+ stored SMS$"]
+default-timeout=0

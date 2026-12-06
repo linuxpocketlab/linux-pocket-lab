@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Linux Pocket Lab, ADR 0013: Debian preferred. Nothing from repo.mobian.org unless it is
+# on the allow-list; allow-listed packages at 100 install when only Mobian has them,
+# and Debian's version (500) wins whenever Debian has the package too.
+# Allow-list since the trim (ADR 0013, session 45: explicit package list, no Mobian
+# metapackage): the kernel and alsa-ucm-conf; everything else the device needs comes from
+# Debian. The build fails if any other installed package comes from Mobian
+# (check-mobian-origin.py).
+# The specific entries come first: apt uses the first matching pin.
+#
+# Both are pinned to one version, which the build takes from Mobian or, once Mobian has
+# dropped it, from our copy (pinned-packages.txt in the device recipe; ADR 0013). To
+# move one: change the version here and in that list, after a test flash.
+#
+# Exception (owner, session 13): alsa-ucm-conf. Mobian's rebuild (1.2.14-1mobian1) is
+# the only one with the OnePlus 6 audio profile (ucm2/OnePlus/enchilada/); Debian has
+# the same package, so it needs a priority above Debian's 500 to be installed at all.
+# 600 (< 1000): picked over Debian's, never a downgrade. One version since 2026-12-05
+# (was any of Mobian's), so our copy matches what is installed.
+
+Package: alsa-ucm-conf
+Pin: version 1.2.14-1mobian1
+Pin-Priority: 600
+
+# Kernel pinned (owner, 2026-11-30, ADR 0013): linux-image-6.18-sdm845 from Mobian's
+# trixie-updates, the version tried on our phone (6.12.117-1 had constant storage
+# errors). 6.18.61-1 until 2026-12-05 (Mobian dropped it), then 6.18.65-1 (owner).
+# Every other version falls to the -1 below. No sdm845-support: it depends on the 6.12
+# kernel package and holds no files.
+Package: linux-image-6.18-sdm845
+Pin: version 6.18.65-1
+Pin-Priority: 100
+
+Package: *
+Pin: release o=Mobian
+Pin-Priority: -1

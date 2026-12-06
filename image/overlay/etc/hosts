@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+127.0.0.1	localhost
+127.0.1.1	lpl
+::1		localhost ip6-localhost ip6-loopback

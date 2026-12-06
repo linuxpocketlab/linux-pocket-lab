@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Linux Pocket Lab (ADR 0023): mobile data. Runs only while data is on: started by
+# `phonectl data on`, stopped by `data off` (never enabled: off after every boot). It
+# connects, sets address, route and DNS on the mobile link, then watches: DNS follows
+# Wi-Fi, and it ends when the connection drops. Whatever ends it, ExecStopPost
+# disconnects and takes the settings off the link.
+[Unit]
+Description=Mobile data
+# never without the firewall (ADR 0024): stopped before the rules go
+BindsTo=nftables.service
+After=nftables.service ModemManager.service systemd-resolved.service
+# a failed connect doesn't leave the system "degraded" (the reason: data status)
+CollectMode=inactive-or-failed
+
+[Service]
+Type=notify
+ExecStart=/usr/share/lpl/modem.py run
+ExecStopPost=/usr/share/lpl/modem.py cleanup
+TimeoutStartSec=180
+TimeoutStopSec=60
+# a stop signals modem.py only, which ends its `ip` / `nft monitor` itself: with the
+# default (the whole group) a monitor could die first and be taken as the reason
+KillMode=mixed

@@ -1,0 +1,292 @@
+{{- $sshkey := or .sshkey "" -}}
+{{- $timezone := or .timezone "Etc/UTC" -}}
+{{- $firstboot := or .firstboot "no" -}}
+{{- $image := or .image "lpl-enchilada" -}}
+{{- $suite := or .suite "trixie" -}}
+{{- $release := or .release "no" -}}
+# SPDX-License-Identifier: GPL-3.0-or-later
+# debos recipe: Linux Pocket Lab for the OnePlus 6 (oneplus-enchilada, SDM845).
+# Build: make image-oneplus6 | make image-oneplus6-firstboot   (out/oneplus6/)
+# The shared root filesystem plus Mobian's SDM845 kernel (linux-image-6.18-sdm845, with
+# the DTB) and an explicit list of device packages (ADR 0013 phase 1 done, session 45:
+# no metapackage; what each one is for: docs/notes/oneplus6-package-list.md), Debian
+# preferred by apt pinning. Follows Mobian's qcom recipes (mobian-recipes, branch mobian-trixie:
+# devices/qcom/bootloader.sh, configs/sdm845.toml, extract-parts.sh); see README.md.
+#
+# Wi-Fi: iwd with its own DHCP (rootfs.yaml); no NetworkManager.
+#
+# Variables: sshkey (injected by build-image.sh), firstboot (yes: lock_on_start=no, so
+# a first boot isn't stuck at the PIN pad, and wayvnc for debugging; no: the user image,
+# without wayvnc, ADR 0015), release (yes: the release variant, ADR 0022: built without
+# sshkey, image/release.sh at the end; no: a dev image, which also gets overlay-dev/:
+# netconsole, off by default), image (artifact name prefix), suite.
+# Artifacts:
+#   <image>.boot.img      Android boot image (kernel+DTB, initrd, cmdline) for
+#                         `fastboot boot` / `fastboot flash boot`
+#   <image>.rootfs.img    ext4 root filesystem without a partition table, for
+#                         `fastboot flash userdata` (raw; fastboot sparses it on the fly)
+#   <image>.packages.txt  installed packages (input for the trim step, ADR 0013)
+# Check them: make check-oneplus6 (tests/check-oneplus6.py).
+
+architecture: arm64
+
+actions:
+  - action: recipe
+    description: Root filesystem (shared; no kernel, it comes from Mobian below)
+    recipe: ../../rootfs.yaml
+    variables:
+      arch: arm64
+      kernel: ""
+      # wayvnc only in the first-boot (dev) image; optional on the locked one (ADR 0015)
+      vnc: "{{ if eq $firstboot "yes" }}yes{{ else }}no{{ end }}"
+      suite: {{ $suite }}
+      sshkey: '{{ $sshkey }}'
+      timezone: '{{ $timezone }}'
+
+  # rootfs.yaml ends with systemd-resolved: /etc/resolv.conf is a symlink into /run
+  # and debos leaves it alone ("not a regular file"), so apt can't resolve names.
+  # A plain copy for the apt steps below; the symlink is put back after them.
+  - action: run
+    description: Name resolution for the apt steps (temporary)
+    chroot: false
+    command: |
+      set -e
+      readlink "$ROOTDIR/etc/resolv.conf" > "$ROOTDIR/etc/resolv.conf.lpl-link"
+      cp --remove-destination /etc/resolv.conf "$ROOTDIR/etc/resolv.conf"
+
+  - action: apt
+    description: Mobian archive keyring (Debian package, ADR 0013)
+    recommends: false
+    packages:
+      - mobian-archive-keyring
+
+  - action: run
+    description: Mobian apt source + Debian non-free-firmware (ADR 0013)
+    chroot: true
+    script: setup-mobian-apt.sh {{ $suite }}
+
+  # Before any Mobian package: the pins (overlay/etc/apt/preferences.d/lpl-mobian),
+  # device.conf, Firefox prefs, USB networking.
+  - action: overlay
+    description: OnePlus 6 files (apt pins, device settings)
+    source: overlay
+
+  - action: run
+    description: Overlay permissions (normalize, like rootfs.yaml)
+    chroot: false
+    command: |
+      cd "$RECIPEDIR/overlay" && find . -mindepth 1 -exec chmod u=rwX,go=rX "$ROOTDIR/{}" \;
+      # must be executable before the kernel package builds the initrd
+      chmod 0755 "$ROOTDIR/etc/initramfs-tools/hooks/lpl-display"
+
+  # Explicit list (ADR 0013 phase 1, session 45), in place of Mobian's qcom-support-common
+  # metapackage; recorded on the phone first (docs/notes/oneplus6-package-list.md). Not
+  # here, from rootfs.yaml (all images): modemmanager + polkitd and nftables (ADR 0023,
+  # 0024), iwd, initramfs-tools. The panel driver comes from the overlay's initramfs hook
+  # (lpl-display).
+  - action: apt
+    description: Device packages - explicit list (ADR 0013)
+    recommends: false
+    packages:
+      # initramfs shell and tools (a Recommends of initramfs-tools; Mobian's initrd has it)
+      - busybox
+      # mobile.root initramfs scripts, qcom-firmware initramfs hook, zz-qcom-bootimg
+      # kernel hook, qcom-modem-setup, bootmac (Wi-Fi / BT MAC), q6voiced
+      - qcom-phone-utils
+      # boot.img: bootimg.sh at build time, zz-qcom-bootimg on the phone
+      - mkbootimg
+      # A/B slots: qbootctl.service marks the slot good; zz-qcom-bootimg finds the active one
+      - qbootctl
+      # first boot: device-signed firmware from the Android partitions (then a reboot)
+      - droid-juicer
+      # GPU microcode (a630_sqe.fw, a630_gmu.bin), loaded at every boot
+      - firmware-qcom-soc
+      # Wi-Fi (ath10k WCN3990 board-2.bin, firmware-5.bin); Bluetooth fallback
+      - firmware-atheros
+      # the DSPs' services: modem file system, firmware over QRTR, protection domains,
+      # QRTR name service + qrtr-lookup (lpl-adsp-link). Wi-Fi runs on the modem DSP.
+      - rmtfs
+      - tqftpserv
+      - protection-domain-mapper
+      - qrtr-tools
+      # qmicli: qcom-modem-setup; ModemManager's Recommends (ADR 0023)
+      - libqmi-utils
+      # bluetoothd (bootmac-bluetooth sets the address through it); also a dependency of
+      # qcom-phone-utils. The quick settings tile itself only uses rfkill.
+      - bluez
+      # swap in RAM (zram0, half the RAM up to 4 GiB), as Mobian
+      - systemd-zram-generator
+
+  # The pinned Mobian packages (ADR 0013): kernel + DTB (linux-image-6.18-sdm845; not
+  # sdm845-support: it wants the 6.12 kernel) and alsa-ucm-conf, at the versions in
+  # pinned-packages.txt, from Mobian while it has them, else our copy (fetched into
+  # $ARTIFACTDIR/pinned/ by build-image.sh). After the list above: the kernel's hooks need
+  # qcom-phone-utils' initramfs scripts and zz-qcom-bootimg.
+  - action: run
+    description: Pinned packages - list and our copies into the chroot (ADR 0013)
+    chroot: false
+    command: |
+      set -e
+      mkdir -p "$ROOTDIR/var/cache/lpl-pinned"
+      cp "$RECIPEDIR/pinned-packages.txt" "$ROOTDIR/var/cache/lpl-pinned/"
+      if [ -d "$ARTIFACTDIR/pinned" ]; then
+        find "$ARTIFACTDIR/pinned" -maxdepth 1 -name '*.deb' -exec cp {} "$ROOTDIR/var/cache/lpl-pinned/" \;
+      fi
+
+  - action: run
+    description: Pinned packages - kernel, alsa-ucm-conf (Mobian, else our copy; ADR 0013)
+    chroot: true
+    script: install-pinned.sh
+
+  # Wi-Fi: iwd + its config come with rootfs.yaml (all images): only iwd drives wlan0.
+  - action: run
+    description: Wi-Fi - iwd alone (rootfs.yaml), no NetworkManager
+    chroot: true
+    script: setup-wifi.sh
+
+  # Audio (owner, session 13): Mobian's alsa-ucm-conf (pinned, above: the only one with
+  # the OnePlus 6 profile) + alsa-utils from Debian for testing (aplay, alsaucm).
+  - action: apt
+    description: Audio - alsa-utils (UCM profiles from the pinned alsa-ucm-conf)
+    recommends: false
+    packages:
+      - alsa-utils
+
+  - action: run
+    description: Only allow-listed packages from Mobian (ADR 0013 pins)
+    chroot: true
+    script: check-mobian-origin.py
+
+  # SSH over USB (overlay: usb-gadget.sh, lpl-usb-gadget.service, 10-usb0.network).
+  # Mobian's NetworkManager-based USB networking (mobile-usb-networking) is not installed
+  # since the trim (ADR 0013).
+  - action: run
+    description: SSH over USB - our gadget
+    chroot: true
+    command: |
+      set -e
+      chmod 0755 /usr/share/lpl/usb-gadget.sh
+      systemctl enable lpl-usb-gadget.service
+
+  # No sound card after some boots (6.18): reconnect the audio DSP's QRTR channel if its
+  # services didn't appear (qrtr-lookup from qrtr-tools).
+  - action: run
+    description: Sound card workaround - audio DSP link check
+    chroot: true
+    command: |
+      set -e
+      chmod 0755 /usr/share/lpl/adsp-link.sh
+      command -v qrtr-lookup >/dev/null
+      systemctl enable lpl-adsp-link.service
+
+  # after the last package step: also kept in the image (phonectl user export, ADR 0020)
+  - action: run
+    description: Package list (image, and artifact for the trim step)
+    chroot: false
+    command: |
+      set -e
+      chroot "$ROOTDIR" dpkg-query -W -f '${Package}\t${Version}\n' \
+        > "$ROOTDIR/usr/share/lpl/image-packages.txt"
+      cp "$ROOTDIR/usr/share/lpl/image-packages.txt" "$ARTIFACTDIR/{{ $image }}.packages.txt"
+
+  - action: run
+    description: Restore the systemd-resolved symlink
+    chroot: false
+    command: |
+      set -e
+      ln -sfn "$(cat "$ROOTDIR/etc/resolv.conf.lpl-link")" "$ROOTDIR/etc/resolv.conf"
+      rm "$ROOTDIR/etc/resolv.conf.lpl-link"
+      chroot "$ROOTDIR" apt-get clean
+
+{{- if eq $firstboot "yes" }}
+
+  - action: run
+    description: First-boot variant - start unlocked (lock_on_start=no)
+    chroot: true
+    command: |
+      set -e
+      sed -i 's/^lock_on_start=.*/lock_on_start=no/' /etc/lpl/device.conf
+      grep -qx 'lock_on_start=no' /etc/lpl/device.conf
+{{- end }}
+{{- if ne $release "yes" }}
+
+  # Dev images only (never release: check-oneplus6 and release.sh fail if it is there):
+  # kernel log over the USB network to the laptop, off until root switches it on
+  # (netconsole.sh on, or netconsole= in device.conf). Runbook: docs/flashing-oneplus6.md.
+  - action: overlay
+    description: Dev image - netconsole (off by default)
+    source: overlay-dev
+
+  - action: run
+    description: Dev image - netconsole permissions, device.conf key (off)
+    chroot: true
+    command: |
+      set -e
+      chmod 0755 /usr/share/lpl/netconsole.sh
+      chmod 0644 /etc/systemd/system/lpl-netconsole.service /etc/udev/rules.d/90-lpl-netconsole.rules
+      printf '%s\n' '' '# Dev images: kernel log over the USB network (off | on | laptop address);' \
+        '# as root: /usr/share/lpl/netconsole.sh on|off|status' 'netconsole=off' >> /etc/lpl/device.conf
+{{- end }}
+
+  - action: run
+    description: machine-id made on the first boot (all images, ADR 0022)
+    chroot: true
+    script: ../../first-boot-id.sh
+{{- if eq $release "yes" }}
+
+  # After every other change to the root filesystem: it also checks the result.
+  - action: run
+    description: Release image - no key, no password, PIN at first start (ADR 0022)
+    chroot: true
+    script: ../../release.sh
+{{- end }}
+
+  # Mobian: one rootfs partition with /boot on it ("bootonroot"); the partition is cut
+  # out afterwards because fastboot flashes one partition at a time. x-systemd.growfs:
+  # the 4 GB filesystem grows to the size of userdata on the first boot.
+  - action: image-partition
+    imagename: {{ $image }}.img
+    imagesize: 4GB
+    partitiontype: msdos
+    mountpoints:
+      - mountpoint: /
+        partition: root
+        options: [x-systemd.growfs]
+    partitions:
+      - name: root
+        fs: ext4
+        start: 1MiB
+        end: 100%
+
+  - action: filesystem-deploy
+    description: Deploy root filesystem into the image
+
+  # After filesystem-deploy: / is the image, so findmnt sees the root UUID. Written to
+  # /root, not /tmp: debos mounts a tmpfs on the chroot's /tmp, invisible from outside.
+  - action: run
+    description: Android boot image (mkbootimg, kernel + DTB + initrd)
+    chroot: true
+    script: bootimg.sh /root/lpl-boot.img
+
+  - action: run
+    description: Move the boot image out of the root filesystem
+    chroot: false
+    command: mv "$ROOTDIR/root/lpl-boot.img" "$ARTIFACTDIR/{{ $image }}.boot.img"
+
+  - action: run
+    description: Cut out the root partition (fastboot flash userdata takes a bare filesystem)
+    postprocess: true
+    command: |
+      set -e
+      img="$ARTIFACTDIR/{{ $image }}.img"
+      pt=$(sfdisk -J "$img")
+      sect=$(echo "$pt" | jq -r '.partitiontable.sectorsize // 512')
+      start=$(echo "$pt" | jq -r '.partitiontable.partitions[0].start')
+      size=$(echo "$pt" | jq -r '.partitiontable.partitions[0].size')
+      dd if="$img" of="$ARTIFACTDIR/{{ $image }}.rootfs.img" bs=4M conv=sparse status=none \
+        iflag=skip_bytes,count_bytes skip=$((start * sect)) count=$((size * sect))
+      # fastboot splits a raw image into 4096-byte sparse blocks and the flash fails if
+      # the size has a remainder (real phone, 2026-11-28). The partition has one; ext4
+      # ends on the last whole block, so cutting it off loses nothing.
+      truncate -s $((size * sect / 4096 * 4096)) "$ARTIFACTDIR/{{ $image }}.rootfs.img"
+      rm "$img"

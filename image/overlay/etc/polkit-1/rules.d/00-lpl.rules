@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Linux Pocket Lab (ADR 0023): polkit grants nothing. polkitd is here only because
+// ModemManager refuses everyone without it, root included. polkitd authorizes root
+// before it reads any rule; everyone else gets NO here, before any package's rules (this
+// file sorts first). systemd-network is left to systemd's own rule. Rights for phone are
+// given by sudo rules only (ADR 0020, 0021, 0023: /etc/sudoers.d/50-lpl).
+polkit.addRule(function(action, subject) {
+    if (subject.user != "systemd-network")
+        return polkit.Result.NO;
+});

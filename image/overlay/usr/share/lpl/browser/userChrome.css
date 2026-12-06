@@ -1,0 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Linux Pocket Lab: let Firefox shrink below its ~500 px minimum width so it fits a
+   phone screen at the real output scale (phonectl links this into the lpl profile). */
+:root, #main-window { min-width: 0 !important; }

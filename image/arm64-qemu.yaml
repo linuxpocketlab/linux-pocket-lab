@@ -1,0 +1,49 @@
+{{- $image := or .image "lpl-arm64.img" -}}
+{{- $sshkey := or .sshkey "" -}}
+{{- $timezone := or .timezone "Etc/UTC" -}}
+# SPDX-License-Identifier: GPL-3.0-or-later
+# debos recipe: Linux Pocket Lab on arm64 in QEMU (-M virt, TCG, direct kernel boot):
+#   the build/boot check before real phones (phase 1). Same root filesystem as amd64-vm.
+# Build: make image-arm64   (passes -t sshkey:"<your public key>")
+# Output in the artifact dir: lpl-arm64.img (root on partition 1), vmlinuz, initrd.img
+
+architecture: arm64
+
+actions:
+  - action: recipe
+    description: Root filesystem (shared)
+    recipe: rootfs.yaml
+    variables:
+      arch: arm64
+      kernel: linux-image-arm64
+      sshkey: '{{ $sshkey }}'
+      timezone: '{{ $timezone }}'
+
+  # after the last package step: what the image came with (phonectl user export, ADR 0020)
+  - action: run
+    description: Image package list
+    chroot: false
+    command: |
+      chroot "$ROOTDIR" dpkg-query -W -f '${Package}\t${Version}\n' \
+        > "$ROOTDIR/usr/share/lpl/image-packages.txt"
+
+  - action: run
+    description: machine-id made on the first boot (all images, ADR 0022)
+    chroot: true
+    script: first-boot-id.sh
+
+  - action: image-partition
+    imagename: {{ $image }}
+    imagesize: 4GB
+    partitiontype: msdos
+    mountpoints:
+      - mountpoint: /
+        partition: root
+    partitions:
+      - name: root
+        fs: ext4
+        start: 1MiB
+        end: 100%
+
+  - action: filesystem-deploy
+    description: Deploy root filesystem into the image
