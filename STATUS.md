@@ -12,7 +12,8 @@ the private development archive; "session N" and commit hashes in older docs poi
   (ADR 0013); our copies of the pinned packages (`.deb` + source) are the `pin-…` releases.
 - **Images:** manual `arm64.yml` runs build and check the release image (no key, no
   password; PIN, admin password and time zone at the first start, ADR 0022) and publish
-  it as a pre-release `oneplus6-release-<commit>-run<id>` with `SHA256SUMS`.
+  it as a pre-release `oneplus6-release-<commit>-run<id>` with `SHA256SUMS`; the first
+  public one is `oneplus6-release-cabebfa-run47688506682` (not yet flashed from there).
 - **Tests:** `make test` 308/308 (dev VM), `make test-release` 26/26 (the release VM's
   first start, without SSH), `make test-arm64` 11/11; CI runs `make test` on every pull
   request.
