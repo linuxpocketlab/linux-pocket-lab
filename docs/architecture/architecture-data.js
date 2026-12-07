@@ -5,7 +5,7 @@
 window.LPL = {
   "snapshot": {
     "date": "2026-12-07",
-    "commit": "a331d6d",
+    "commit": "d891b5a",
     "label": "public repo, the first public release on the phone, image identity, a failing suspend reported"
   },
   "STATUS_INFO": {
