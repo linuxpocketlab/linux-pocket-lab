@@ -15,7 +15,7 @@ the private development archive; "session N" and commit hashes in older docs poi
   password; PIN, admin password and time zone at the first start, ADR 0022) and publish
   it as a pre-release `oneplus6-release-<commit>-run<id>` with `SHA256SUMS`; current:
   `oneplus6-release-905125d-run47894720338`. The first public one (`cabebfa`, the phone's,
-  the saved known-good set) wasn't carried over to the re-created repo; its files are kept.
+  the saved known-good set) is no longer published; its files are kept.
 - **Which image:** images built from now on say it: `IMAGE_ID`, `IMAGE_VERSION` (commit,
   `-dirty`) and `BUILD_ID` (CI run, else `local`) in os-release, `image` in
   `phonectl status --json`. The phone's `cabebfa` doesn't yet: the next flash brings it.
@@ -54,8 +54,7 @@ repaired; VM-tested, not on the phone yet. Cause and recovery are open.
 
 ## Workflow
 
-Incident (2026-12-07): GitHub's squash merges of PRs #1–#5 took another address of the owner's account as author; the repo was re-created with those five commits' author corrected (same trees).
-Prevention: merges set the no-reply address explicitly (`--author-email`), and the pre-push hook refuses any other author or committer address (AGENTS.md, CONTRIBUTING).
+Commit author addresses are enforced: merges + pre-push hook.
 
 One branch and pull request per task; the PR description is the session report; merged
 (squash) only on the owner's "merge" (AGENTS.md). Maintainers install the pre-push hook
