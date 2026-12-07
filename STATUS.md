@@ -4,16 +4,17 @@ _Current state in about one page. Update it at the end of every session (AGENTS.
 replace what changed, don't append a log. Commits from before the public release are in
 the private development archive; "session N" and commit hashes in older docs point there._
 
-## Now (2026-12-06, first public release)
+## Now (2026-12-07)
 
-- **One device:** the OnePlus 6 (`enchilada`). The maintainer's phone runs a CI-built
-  **release image** in daily use since 2026-12-06, flashed from release assets with
-  checksums checked. Kernel: Mobian's `linux-image-6.18-sdm845` 6.18.65-1, pinned
+- **One device:** the OnePlus 6 (`enchilada`). The maintainer's phone runs the first
+  public release, **`cabebfa`**, since 2026-12-07: flashed from its release assets
+  (checksums and `check-oneplus6` checked) and started the way a newcomer would, from the
+  README and the runbook, which were fixed where they fell short (runbook log). Kernel: Mobian's `linux-image-6.18-sdm845` 6.18.65-1, pinned
   (ADR 0013); our copies of the pinned packages (`.deb` + source) are the `pin-…` releases.
 - **Images:** manual `arm64.yml` runs build and check the release image (no key, no
   password; PIN, admin password and time zone at the first start, ADR 0022) and publish
   it as a pre-release `oneplus6-release-<commit>-run<id>` with `SHA256SUMS`; the first
-  public one is `oneplus6-release-cabebfa-run47688506682` (not yet flashed from there).
+  public one is `oneplus6-release-cabebfa-run47688506682`, the saved known-good set.
 - **Tests:** `make test` 308/308 (dev VM), `make test-release` 26/26 (the release VM's
   first start, without SSH), `make test-arm64` 11/11; CI runs `make test` on every pull
   request.
@@ -31,6 +32,8 @@ the private development archive; "session N" and commit hashes in older docs poi
 - Sound through PipeWire: speaker, built-in mics, headphones, volume keys (ADR 0026).
 - Agent-ready: `~/AGENTS.md` and the manual in `/usr/share/lpl/agents/`, the user layer in
   `~/.config/lpl/`, `phonectl user export|import` across a reflash (ADR 0020).
+- First start of a release image: the clock at the build time before time sync, PIN,
+  admin password, time zone, `ssh import` / `pair` (ADR 0022).
 
 Not yet: voice calls (never, ADR 0004), disk encryption, screen rotation, CJK fonts in
 the browser, a separate user account for agents.
@@ -39,6 +42,15 @@ the browser, a separate user account for agents.
 
 One line each in the README ("Known issues") and in [TASKS.md](TASKS.md) ("Known issues
 at launch"), with what is known about each further up in TASKS.
+
+New (2026-12-07): after a USB drop the phone's USB controller refused every suspend until
+a restart (TASKS, "USB stuck after a drop").
+
+## Workflow
+
+One branch and pull request per task; the PR description is the session report; merged
+(squash) only on the owner's "merge" (AGENTS.md). Maintainers install the pre-push hook
+that keeps private values out (CONTRIBUTING). Planning chat: `docs/notes/planning-handoff.md`.
 
 ## Next
 

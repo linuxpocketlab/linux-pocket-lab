@@ -4,7 +4,7 @@ Status: written before we had the phone (session 12). **Our image boots on the p
 (since 2026-11-28; kernel 6.18.61-1 since 2026-11-30, **6.18.65-1** pinned since
 2026-12-05, ADR 0013): terminal, touch,
 Wi-Fi, SSH over Wi-Fi and USB. **Since 2026-12-06 the phone runs a release image from CI's
-release assets** (ADR 0022). Next: [next phone step](#next-phone-step). Every step
+release assets** (ADR 0022); since 2026-12-07 the first public one, `cabebfa`. Next: [next phone step](#next-phone-step). Every step
 that we couldn't check is marked **unverified**. Fix this file as you go: change "unverified"
 into what actually happened.
 
@@ -324,6 +324,36 @@ SSH after this flash: `-o UserKnownHostsFile=out/known_hosts_17e -o HostKeyAlias
 (Wi-Fi: `root@` the phone's Wi-Fi address). The phone's time zone is `Etc/UTC` (release image) until
 `phonectl timezone` is set.
 
+**2026-12-07, the first public release: `cabebfa`** (pre-release
+`oneplus6-release-cabebfa-run47688506682` of green manual run 47688506682; downloaded with
+`gh`, both checksum files OK, `check-oneplus6` passed here incl. `/usr/lib/clock-epoch`
+2026-12-06 19:10 UTC; flashed by the builder at the owner's request, 09:46 CET, slot a;
+done the way a newcomer would, from the README quick start and this runbook):
+
+| What | Result |
+|---|---|
+| Before | export, full private copy of `/home/phone` (2736 entries, as on the phone), root settings, in `out/phone-backup-2026-12-07/` |
+| To fastboot | `systemctl reboot --reboot-argument=bootloader` over SSH, 8 s |
+| Flash | no `error:` / `FAILED`, 17/17 `userdata` chunks; `erase userdata` asks "Did you mean to fastboot format…" (harmless) |
+| First boot | clean: firmware boot from +18 s, its restart at +37 s, the second boot at +61 s |
+| **Clock before time sync** | **at the build time**: `System time advanced to timestamp on /usr/lib/clock-epoch: 2026-12-06 19:10:19 UTC`; both boots' journals start there (not April); the owner's `timedatectl` before Wi-Fi said so too. Time sync about 2 min after Wi-Fi (the first server timed out) |
+| First start (owner) | PIN twice, admin password twice, time zone left at UTC (Enter); later `phonectl timezone` over SSH without the admin password |
+| Wi-Fi without root | `phonectl wifi connect`: no `sudo` line; the first association timed out in the handshake, iwd connected by itself 19 s later |
+| `ssh import gh:USER` | worked first time (after time sync this time, so not a test of HTTPS before sync; `make test-release` covers that) |
+| `ssh pair` + `make pair` over USB | a throwaway key: added after `y`, login with it, port 2223 closed after; removed (`ssh-keys.py remove`), refused afterwards |
+| Root over SSH | step 4 of [after a release flash](#after-a-release-flash), by the owner on the phone |
+| Nothing baked in | only the imported key in `/etc/ssh/authorized_keys/`, no `authorized_keys` elsewhere; `1234` matches neither password (libcrypt); `lock_on_start=yes`; no wayvnc, no netconsole files or setting; sshd: keys only from `/etc/ssh/authorized_keys/%u`, no password login; sysctls 0 / 1; `running` |
+| Import etc. | `curl` + `locales` as root, `user import` (apps, font, git history); SMS store (7) and Claude Code from the home copy |
+| Mobile data | `data apn` + `data on` without root: LTE, HTTPS over IPv4 and IPv6 on `qmapmux0.0` |
+| SMS | a new one saved (8), "New SMS", nothing of it in the journal or the session logs |
+| Sound | speaker test sound clean; headphones: default output switched by itself, clean; browser video in the headphones, then on the speaker after unplugging (owner) |
+| **Found: USB stuck after a drop** | 1 s after the first `data on` the laptop logged `usb1-port9: disabled by hub (EMI?)`, then `unable to enumerate`. On the phone dwc3 then said `failed to enable ep0out` at every unplug / suspend, and **every suspend failed** (`dwc3 … failed to suspend: error -11`, `systemd-suspend.service` failed): the screen went dark and one press brought the PIN pad, but the phone hadn't slept. A gadget rebind didn't help; a restart fixed the phone; that laptop port still couldn't enumerate it, another port could. `data on` with USB in again (other port): no drop. TASKS |
+| Suspend (after the restart) | unplugged, Power: suspended 82 s, **one Power press** (wake IRQ 189) → PIN pad (owner); data still on |
+| USB network | after the replug: `configured`, DHCP, ping |
+| Health | no failed units, sound card, `#6.18.65-1` |
+
+SSH after this flash: `-o UserKnownHostsFile=out/known_hosts_cabebfa -o HostKeyAlias=10.66.0.1`.
+
 ## Screen dark, `CrashDump Mode`, or the phone seems dead
 
 | Laptop (`lsusb`) | Meaning | Do |
@@ -332,6 +362,7 @@ SSH after this flash: `-o UserKnownHostsFile=out/known_hosts_17e -o HostKeyAlias
 | `05c6:9008`, screen black | Qualcomm emergency download mode (EDL); looks off. On 2026-11-28 Power + Volume up held ~10 s in CrashDump led here | unplug USB, hold **Power** alone ~20-30 s, then Power ~3 s |
 | `18d1:d00d` | fastboot | `fastboot reboot` |
 | `1d6b:0104` | our system runs (a black screen may be the panel) | press Power twice; `ssh phone@10.66.0.1` |
+| nothing; laptop log `usbN-port…: unable to enumerate USB device` (after `disabled by hub (EMI?)`) | that laptop port gave up on the phone (2026-12-07) | another laptop port or cable. If the phone's suspend fails since (`journalctl -k`: `dwc3 … failed to suspend: error -11`), restart the phone |
 
 On 2026-11-28 holding Power alone ~20 s booted the phone from EDL. Don't use flashing or
 "unbrick" tools for either mode.
@@ -382,17 +413,18 @@ first-boot set is a local build of a commit whose arm64 run is green.
 
 | Folder | What | State |
 |---|---|---|
-| **`out/oneplus6-release-17e5eea/`** release (6.18) | `main` at `17e5eea`, kernel 6.18.65-1, **CI's release assets** (pre-release `oneplus6-release-17e5eea-run47651774370`; only the compressed rootfs left out, still on GitHub) | **known good: flashed 2026-12-06, the release first start and all on-phone checks passed** ([log](#real-phone-log)), `SHA256SUMS.release-17e5eea` (the images), `SHA256SUMS.assets-run47651774370` (the assets as downloaded), `check-oneplus6.txt`. A release image: after flashing, [after a release flash](#after-a-release-flash) |
+| **`out/oneplus6-release-cabebfa/`** release (6.18) | `main` at `cabebfa` (the first public release), kernel 6.18.65-1, **CI's release assets** (pre-release `oneplus6-release-cabebfa-run47688506682`; only the compressed rootfs left out, still on GitHub) | **known good: flashed 2026-12-07, the release first start and all on-phone checks passed** ([log](#real-phone-log)), `SHA256SUMS.release-cabebfa` (the images), `SHA256SUMS.assets-run47688506682` (the assets as downloaded), `check-oneplus6.txt`. A release image: after flashing, [after a release flash](#after-a-release-flash) |
 | **`out/oneplus6-7f03e71/`** firstboot (6.18) | `main` at `7f03e71`, kernel **6.18.65-1**, trimmed package list | known good: flashed 2026-12-05, all on-phone checks and the overnight soak passed, `SHA256SUMS.firstboot-7f03e71`. **Local build** (`check-oneplus6` passed; same package list as green run 47546735741, kernel + DTB byte-identical): flashing it needs the owner's explicit OK. The dev image (key, `1234`, netconsole) |
 
 The `227fcf5` set (6.18.61-1, the last image with that kernel) and the old CI downloads
-were deleted (owner, 2026-12-06, disk).
+were deleted (owner, 2026-12-06, disk); the `17e5eea` release set too, replaced by
+`cabebfa` (owner, 2026-12-07).
 
 ```sh
-d=out/oneplus6-release-17e5eea                             # or out/oneplus6-7f03e71
+d=out/oneplus6-release-cabebfa                             # or out/oneplus6-7f03e71
 (cd "$d" && sha256sum -c SHA256SUMS.release-* 2>/dev/null || sha256sum -c SHA256SUMS.firstboot-*)   # intact?
 ```
-Then [step 5](#5-flash) (with `$d/` in place of `out/oneplus6/` for a copy saved elsewhere). Afterwards: new SSH host
+Then [step 5](#5-flash) with `N=$d/lpl-enchilada-release` (or `$d/lpl-enchilada-firstboot`). Afterwards: new SSH host
 key (`ssh-keygen -R`, step 5); the release set then needs [its first start](#after-a-release-flash);
 the first-boot set needs `lock_on_start=yes` and Wi-Fi by hand, and holds the building
 laptop's SSH public key and time zone: don't pass it on.
@@ -444,8 +476,9 @@ Not compared: configuration files in Mobian's root filesystem that no package ab
 
 ## Next phone step
 
-Done 2026-12-06: the first release image from CI's release assets is on the phone, its
-first start and the checks passed ([log](#real-phone-log)). For the next flash:
+Done 2026-12-07: the first public release (`cabebfa`) is on the phone, flashed from the
+README and this runbook as a newcomer would; its first start and the checks passed
+([log](#real-phone-log)). For the next flash:
 [before](#before-a-reflash-save-what-is-on-the-phone), step 0 (manual run, download, both
 checksums), step 5 (stop at any `error:` or `FAILED`), then
 [after a release flash](#after-a-release-flash) (a local first-boot build:
@@ -454,7 +487,8 @@ checksums), step 5 (stop at any `error:` or `FAILED`), then
 ### Before a reflash: save what is on the phone
 
 A flash replaces everything on the phone. On the laptop, as late as possible before it
-(address: USB `10.66.0.1`, or the Wi-Fi one):
+(address: USB `10.66.0.1`, or the Wi-Fi one). The `root@` lines need the laptop's key in
+root's file (a dev image has it; a release image after [step 4](#after-a-release-flash)):
 
 ```sh
 P=10.66.0.1; umask 077; mkdir -p ~/lpl-backups
@@ -477,8 +511,13 @@ B=out/phone-backup-$(date +%F); install -d -m 0700 "$B"
 ssh root@$P 'tar -C /home -cpf - --numeric-owner phone' > "$B/home-phone.tar"
 tar -tf "$B/home-phone.tar" | grep -c . ; tar -tf "$B/home-phone.tar" | grep -E 'lpl/sms/|\.claude/' | head
 ssh root@$P 'cd /home && find phone | wc -l'                     # same count as the tar
-sha256sum "$B/home-phone.tar" > "$B/SHA256SUMS"; chmod 0600 "$B"/*
+ssh root@$P 'tar -C / -cpf - var/lib/iwd var/lib/lpl/modem.conf etc/lpl/device.conf var/lib/systemd/pstore' > "$B/root-settings.tar"
+cp ~/lpl-backups/lpl-user-*.tar.gz "$B/"                         # the newest export, next to it
+(cd "$B" && sha256sum * > SHA256SUMS); chmod 0600 "$B"/*
 ```
+`root-settings.tar` holds the saved Wi-Fi networks with their passphrases, the APN and
+`device.conf`: private like the rest. It is for looking things up after the flash (the
+APN, a passphrase), not for unpacking over the new system.
 
 ### After a reflash
 
@@ -511,18 +550,22 @@ laptop can log in until you add a key **on the phone**. In this order:
 1. Wait for the two boots (step 5.3). The phone shows **"Choose a PIN (6 to 12 digits)"**:
    type it twice. Then the terminal runs `phonectl setup`: the **admin (root) password**,
    twice (at least 8 characters, not the PIN). Then, optional, **"Time zone [UTC]:"**: a
-   name like `America/New_York` or just the city (Enter keeps UTC; `phonectl timezone NAME`
-   later). Then the normal tmux session.
+   name like `America/New_York` or just the city (Enter keeps UTC; later `phonectl
+   timezone NAME`, no admin password). Then the normal tmux session.
 2. Wi-Fi, on the phone, no root: `phonectl wifi connect 'NETWORK'` (asks the passphrase).
-   The clock: images from session 49 on start at their build time at the latest
-   (`/usr/lib/clock-epoch`), so HTTPS works before time sync. **An older image** (e.g.
-   `17e5eea`) starts in April 2026: before step 3's import wait until `timedatectl` says
-   `System clock synchronized: yes`.
+   The clock: release images from `cabebfa` (the first public one) on start at their
+   build time at the latest (`/usr/lib/clock-epoch`; `timedatectl` before Wi-Fi shows a
+   time after the build), so HTTPS works before time sync. Time sync can take a few
+   minutes when the first time server doesn't answer. **An older image** (`17e5eea`)
+   starts in April 2026: before step 3's import wait until `timedatectl` says `System
+   clock synchronized: yes`.
 3. An SSH key for `phone`, on the phone (admin password): `phonectl ssh import gh:USER`
    (Wi-Fi; check the fingerprints it shows), or over USB `phonectl ssh pair` on the phone
    and `make pair` on the laptop (same fingerprint on both, then `y`). Then on the laptop:
    `ssh-keygen -R 10.66.0.1`, `ssh phone@10.66.0.1` (new host key: keep a known_hosts
-   file per flash, `out/known_hosts_<commit>`).
+   file per flash, `out/known_hosts_<commit>`, e.g. `ssh -o
+   UserKnownHostsFile=out/known_hosts_cabebfa -o HostKeyAlias=10.66.0.1 …`; the alias
+   lets the same file serve the Wi-Fi address).
 4. **Root over SSH from the laptop** (a dev phone only; `make sync` and the tests need it;
    no `phonectl` verb on purpose): copy the laptop's public key and put it into root's
    file with the admin password:
@@ -535,13 +578,20 @@ laptop can log in until you add a key **on the phone**. In this order:
    (no `authorized_keys`); `grep lock_on_start /etc/lpl/device.conf` (yes); no
    `/usr/bin/wayvnc`, no `/usr/share/lpl/netconsole.sh`; `cat /etc/ssh/sshd_config.d/00-lpl-release.conf`;
    `sysctl dev.tty.legacy_tiocsti kernel.yama.ptrace_scope` (0, 1); `systemctl --failed`.
-6. Then as after any reflash: as root `apt-get install --no-install-recommends curl
-   locales` (the import's packages; else it asks for the admin password), the user layer
-   (import), the SMS store and Claude Code from the home copy (`tar -C /home -xpf
-   home-phone.tar --numeric-owner phone/.local/share/lpl/sms phone/.claude
-   phone/.claude.json phone/.local/share/claude phone/.local/bin/claude`, as root),
-   `phonectl data apn NAME` + `data on`, sound, suspend + one-press wake, USB network,
-   `phonectl timezone` (the image's is `Etc/UTC`).
+6. Then as after any reflash (`B` = the backup folder from
+   [before](#before-a-reflash-save-what-is-on-the-phone), `P=10.66.0.1`):
+   ```sh
+   ssh root@$P 'apt-get update && apt-get install -y --no-install-recommends curl locales'  # the export's "extra packages"
+   scp $B/lpl-user-*.tar.gz phone@$P:lpl-user.tar.gz
+   ssh -t phone@$P 'phonectl user import lpl-user.tar.gz && rm lpl-user.tar.gz'
+   # SMS store and Claude Code from the home copy (streams the whole tar, about 1 min on USB):
+   ssh root@$P 'tar -C /home -xpf - --numeric-owner phone/.local/share/lpl/sms phone/.claude phone/.claude.json phone/.local/share/claude phone/.local/bin/claude' < $B/home-phone.tar
+   ```
+   (Leave out of the `tar` list what the copy doesn't have, else `tar` stops with "Not
+   found in archive".) Then `phonectl data apn NAME` + `data on` (no admin password; the
+   APN is in `root-settings.tar`), `phonectl timezone NAME` if you skipped it (the
+   image's is `Etc/UTC`), sound (speaker, headphones, browser), suspend + one-press wake
+   on battery, USB network after a replug, `systemctl --failed`.
 
 ### If it fails: evidence
 
@@ -587,54 +637,70 @@ image from <https://images.mobian.org/qcom/weekly/>
 on that file uses their image key, which we don't have, so it wasn't checked);
 `out/phone-2026-11-27/` is the boot image flashed that day.
 
-## 0. Before flashing: CI green
+## 0. Download and check a release
 
 **Flash only images CI built and checked (release assets, checksums verified); a local build needs the owner's explicit OK each time.** (owner, 2026-12-06)
 
+CI attaches the checked **release** image (ADR 0022) to a pre-release
+**`oneplus6-release-<commit7>-run<run id>`** under the repo's
+[Releases](https://github.com/linuxpocketlab/linux-pocket-lab/releases):
+`lpl-enchilada-release.boot.img`, `….rootfs.img.zst` (zstd, about 0.6 GB; split into
+`….rootfs.img.zst.partNN` if it were ever over GitHub's 2 GiB per file),
+`….packages.txt`, `SHA256SUMS` (the assets as uploaded) and `SHA256SUMS.img` (the
+unpacked images, what gets flashed). Take the newest one.
+
+Needs: `gh` logged in (`gh auth login`, also for a public repo), `zstd`, `debugfs`
+(package `e2fsprogs`), about 5 GB free. In a clone of this repo, **at the release's
+commit** (the 7 characters after `oneplus6-release-`), because the checks compare the
+image with the checkout's files; a newer checkout can fail checks that are only
+differences in newer files, not a broken download:
+
+```sh
+TAG=oneplus6-release-<commit7>-run<run id>          # the pre-release's name
+git fetch origin && git switch --detach "$(echo "$TAG" | cut -d- -f3)"   # its commit
+D=out/$TAG; install -d "$D"
+gh release download "$TAG" -R linuxpocketlab/linux-pocket-lab --dir "$D"
+(cd "$D" && sha256sum -c SHA256SUMS) || echo STOP          # the download is what CI uploaded
+N=$D/lpl-enchilada-release
+if [ -e "$N.rootfs.img.zst" ]; then zstd -d "$N.rootfs.img.zst" -o "$N.rootfs.img"
+else cat "$N".rootfs.img.zst.part* | zstd -d -o "$N.rootfs.img"; fi
+(cd "$D" && sha256sum -c SHA256SUMS.img) || echo STOP      # the unpacked images are what CI checked
+python3 tests/check-oneplus6.py "$D"                        # last line: "all checks passed"
+rm -f "$N".rootfs.img.zst*                                  # 0.6 GB back
+git switch -                                                # back to your branch
+```
+Then flash `$N.boot.img` and `$N.rootfs.img` in [step 5](#5-flash), and the release
+image's first start follows ([after a release flash](#after-a-release-flash)). The rootfs
+image is 3.7 GiB apparent, about 1.7 GiB on disk (sparse).
+
+**Only the release image is attached:** CI's first-boot image carries a throwaway SSH key
+whose private half is gone with the runner (no one can log in to it) and the dev PIN
+`1234`. A first-boot / dev image is always a **local build**: build the commit CI built
+and checked, `make check-oneplus6`, and **ask the owner each time** (say that it is a
+local build).
+
+### Maintainers: making a release (CI green)
+
 **Start the arm64 workflow by hand (workflow_dispatch) before flashing and confirm it is
-green.** (owner, sessions 15–16)
-The weekly scheduled run is not enough: it builds and checks only the locked image. A
-manual run (input `firstboot`, default `true`) builds and checks **both** OnePlus 6
-images, including the first-boot image you flash first.
+green.** (owner, sessions 15–16) Contributors without write access can't; they take the
+newest pre-release above.
+The weekly scheduled run is not enough: it builds and checks only the release image and
+publishes no pre-release. A manual run (input `firstboot`, default `true`) builds and checks
+**both** OnePlus 6 images, and its last step (`scripts/release-assets.sh`) publishes the
+release image as the pre-release above.
 
 ```sh
 git status --short && git log -1 --format=%H     # clean tree; the commit you'll flash
 gh workflow run arm64.yml --ref main -f firstboot=true   # test-arm64 + oneplus6, both images (~35 min)
 gh run watch "$(gh run list --workflow arm64.yml --event workflow_dispatch --limit 1 --json databaseId -q '.[0].databaseId')" --exit-status
-gh run list --workflow arm64.yml --event workflow_dispatch --limit 1 --json headSha,conclusion   # same commit, success
-make image-oneplus6-firstboot && make check-oneplus6   # build that commit, check locally too
+gh run list --workflow arm64.yml --event workflow_dispatch --limit 1 --json headSha,conclusion,databaseId   # same commit, success
+gh release list --limit 5                        # its pre-release: TAG for the commands above
 ```
 - In the run, the `oneplus6` job's step "Build OnePlus 6 first-boot image (manual runs)"
-  must have run (not skipped), and the check step lists `== lpl-enchilada` and
+  must have run (not skipped), and the check step lists `== lpl-enchilada-release` and
   `== lpl-enchilada-firstboot`.
-- **The images you flash come from that run** (since 2026-12-06): its last step
-  (`scripts/release-assets.sh`) attaches the **release** image, as `make check-oneplus6`
-  checked it, to a pre-release **`oneplus6-release-<commit7>-run<run id>`**:
-  `lpl-enchilada-release.boot.img`, `….rootfs.img.zst` (zstd; split into
-  `….rootfs.img.zst.partNN` if it were ever over GitHub's 2 GiB per file: about 0.6 GB
-  now), `….packages.txt`, `SHA256SUMS` (the assets as uploaded) and `SHA256SUMS.img` (the
-  unpacked images, what gets flashed). Download and check:
-
-  ```sh
-  RUN=<run id>; TAG=$(gh release list --limit 20 --json tagName -q ".[].tagName" | grep -- "-run$RUN\$")
-  D=out/ci-$RUN; install -d "$D"
-  gh release download "$TAG" --dir "$D"
-  (cd "$D" && sha256sum -c SHA256SUMS) || echo STOP          # the download is what CI uploaded
-  N=$D/lpl-enchilada-release
-  if [ -e "$N.rootfs.img.zst" ]; then zstd -d "$N.rootfs.img.zst" -o "$N.rootfs.img"
-  else cat "$N".rootfs.img.zst.part* | zstd -d -o "$N.rootfs.img"; fi
-  (cd "$D" && sha256sum -c SHA256SUMS.img) || echo STOP      # the unpacked images are what CI checked
-  python3 tests/check-oneplus6.py "$D"                        # and pass the checks here too
-  rm -f "$N".rootfs.img.zst*                                  # 0.6 GB back
-  ```
-  Then flash `$N.boot.img` and `$N.rootfs.img` in step 5 (in place of
-  `out/oneplus6/lpl-enchilada-firstboot.*`), and the release image's first start follows
-  ([after a release flash](#after-a-release-flash)).
-- **Only the release image is attached:** CI's first-boot image carries a throwaway SSH key
-  whose private half is gone with the runner (no one can log in to it) and the dev PIN
-  `1234`. A first-boot / dev image is always a **local build**: build the commit CI built
-  and checked, `make check-oneplus6`, and **ask the owner each time** (say that it is a
-  local build).
+- For a dev image of the same commit: `make image-oneplus6-firstboot && make
+  check-oneplus6` (a local build: the owner's OK first).
 
 ### Host
 
@@ -774,21 +840,37 @@ active slot when no slot is given. `userdata` is shared. Plan: put lpl on the ac
 slot (Mobian tested `a`), leave the other slot's stock `boot`/`dtbo` alone as a way back
 (the step 3 backup has both slots anyway).
 
+0. **Into fastboot** (the phone shows a green **START**; `fastboot devices` lists it):
+   - from Android: `adb reboot bootloader`, or with the phone off hold **Power + Volume
+     up** (step 2);
+   - from a running Linux Pocket Lab with root's key from the laptop (after a release
+     flash, [step 4](#after-a-release-flash)): `ssh root@10.66.0.1 systemctl reboot
+     --reboot-argument=bootloader` (about 10 s; `systemctl reboot bootloader` is refused,
+     "Too many arguments"). Without that key: on the phone `sudo systemctl reboot
+     --reboot-argument=bootloader` (admin password), or power off and the keys.
+   Before reflashing a phone that runs it: [save what is on it](#before-a-reflash-save-what-is-on-the-phone).
 1. Pick the slot (optional; Mobian: "before any other fastboot command"):
 
    ```sh
    fastboot getvar current-slot
    fastboot --set-active=a
    ```
-2. Flash root filesystem and boot image, then reboot (Mobian's order):
+2. Flash root filesystem and boot image, then reboot (Mobian's order). `N` is the image
+   name without its ending: a release from [step 0](#0-download-and-check-a-release)
+   (`N=$D/lpl-enchilada-release`), or a local dev build
+   (`N=out/oneplus6/lpl-enchilada-firstboot`):
 
    ```sh
-   fastboot flash boot out/oneplus6/lpl-enchilada-firstboot.boot.img
+   fastboot flash boot $N.boot.img
    fastboot erase userdata                       # Mobian: optional, helps after another distro
-   fastboot -S 100M flash userdata out/oneplus6/lpl-enchilada-firstboot.rootfs.img
+   fastboot -S 100M flash userdata $N.rootfs.img
    fastboot erase dtbo
-   fastboot reboot
+   fastboot reboot                               # only if nothing above said error: or FAILED
    ```
+   - Messages that are fine: `Did you mean to fastboot format this ext4 partition?` (at
+     `erase userdata`), `Invalid sparse file format at header magic` (below), and 17-19
+     `Sending sparse 'userdata' n/N … OKAY` chunks (about 2 min). `erase dtbo` printed a
+     total time of 95 s once (2026-12-07) though the erase itself took 0.01 s.
    - `-S 100M`: send the image in 100 MB sparse chunks (Mobian). Our rootfs is a raw ext4
      image (Mobian's is already sparse); fastboot converts it on the fly and prints
      `Invalid sparse file format at header magic` for any raw image. The file size must be
@@ -818,8 +900,11 @@ slot (Mobian tested `a`), leave the other slot's stock `boot`/`dtbo` alone as a 
      `boot_a` and reboot into it. With our image flashed, it just adds the firmware to
      the initrd (read from droid-juicer's package, 2026-11-24; **unverified** on the phone).
 3. Expect **two boots**: the first one extracts firmware and reboots by itself
-   (`droid-juicer`), and grows the filesystem to the size of userdata (takes a while).
-   Then go through [first-boot-checklist.md](first-boot-checklist.md) (USB SSH first).
+   (`droid-juicer`), and grows the filesystem to the size of userdata (about a minute
+   in all on 2026-12-07). Then: a **release image** →
+   [after a release flash](#after-a-release-flash) (no SSH until you add a key on the
+   phone); a **dev image** → the passwords below and
+   [first-boot-checklist.md](first-boot-checklist.md) (USB SSH first).
 
 Later kernel updates on the phone: `qcom-phone-utils`' hook
 (`/etc/kernel/postinst.d/zz-qcom-bootimg`) rebuilds the boot image from the running one
@@ -833,7 +918,8 @@ the phone is lost); for one setting, editing `/etc/lpl/device.conf` over SSH is 
 ADR 0019): on the laptop `ssh-keygen -R 10.66.0.1` (and the Wi-Fi address if you used
 it). It stays the same across reboots.
 
-**Then, once per flash** (images from ADR 0020 on), typed on the laptop:
+**Then, once per flash of a dev image** (own builds from ADR 0020 on; a release image
+asks for both at its first start instead), typed on the laptop:
 
 ```sh
 ssh -t root@10.66.0.1 passwd          # root's password: what sudo asks for on the phone

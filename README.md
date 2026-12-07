@@ -61,22 +61,24 @@ issues" first. What works and what's next: [STATUS.md](STATUS.md).
 ## Quick start: OnePlus 6
 
 You need a OnePlus 6 with an **unlocked bootloader** (unlocking wipes it), its unique
-partitions backed up (above), and a Debian or Ubuntu laptop with `fastboot`, `gh` and
-`zstd`. The full runbook is [docs/flashing-oneplus6.md](docs/flashing-oneplus6.md).
+partitions backed up (above), a clone of this repo, and a Debian or Ubuntu laptop with
+`fastboot`, `gh` (logged in: `gh auth login`), `zstd`, `debugfs` (`e2fsprogs`) and about
+5 GB free. The full runbook is [docs/flashing-oneplus6.md](docs/flashing-oneplus6.md).
 
 1. **Release assets:** take the newest `oneplus6-release-…` pre-release under this repo's
    [Releases](https://github.com/linuxpocketlab/linux-pocket-lab/releases). Download it,
-   check `SHA256SUMS`, unpack the rootfs, check `SHA256SUMS.img`: the commands are in the
-   runbook's [step 0](docs/flashing-oneplus6.md#0-before-flashing-ci-green).
+   check `SHA256SUMS`, unpack the rootfs, check `SHA256SUMS.img` and run the image checks:
+   the commands are in the runbook's [step 0](docs/flashing-oneplus6.md#0-download-and-check-a-release).
 2. **Flash** `boot` and `userdata` with `fastboot`: runbook [step 5](docs/flashing-oneplus6.md#5-flash)
-   (with the release files in place of the `firstboot` ones). The first boot copies
-   firmware from the Android partitions and restarts once.
+   (how to get into fastboot, the release commands, the messages you can ignore). The
+   first boot copies firmware from the Android partitions and restarts once.
 3. **First start** on the phone: choose a PIN (6 to 12 digits), then an admin (root)
-   password, then the time zone (optional, UTC by default). Wi-Fi: `phonectl wifi connect
-   NAME` (no admin password needed). The release image has no SSH key and no password
-   built in; remote login is off until you add a key on the phone: `phonectl ssh import
-   gh:YOUR_GITHUB_NAME`, or `phonectl ssh pair` and then `make pair` on the laptop (over
-   USB). Runbook: [after a release flash](docs/flashing-oneplus6.md#after-a-release-flash).
+   password, then the time zone (optional, UTC by default; later `phonectl timezone
+   NAME`). Wi-Fi: `phonectl wifi connect NAME` (no admin password needed). The release
+   image has no SSH key and no password built in; remote login is off until you add a
+   key on the phone (admin password): `phonectl ssh import gh:YOUR_GITHUB_NAME`, or
+   `phonectl ssh pair` and then `make pair` on the laptop (over USB). Runbook:
+   [after a release flash](docs/flashing-oneplus6.md#after-a-release-flash).
 
 **Your own build** instead: `make image-oneplus6-release` (as CI does), or
 `make image-oneplus6-firstboot` for a development image. Development images carry your
@@ -146,6 +148,8 @@ On the OnePlus 6 (details and progress: [TASKS.md](TASKS.md), "Known issues at l
   hold Power about 20 s to start again. Below Linux; cause unknown.
 - **No sound card after some boots** (3 of 29): a service reconnects the audio DSP and the
   card comes back by itself.
+- **USB link to the laptop:** it dropped once and left the phone unable to suspend (the
+  screen goes dark, the phone stays awake); a restart fixes it, another laptop port helped.
 
 Also: no screen rotation, no disk encryption yet, receive-only SMS, and Ctrl / Alt on the
 on-screen keyboard only with its first layer (`!` and `?` are ⇧ 1 and ⇧ .).

@@ -65,6 +65,29 @@ human's. Forgot it? `git commit --amend -s` (last commit) or
 - A maintainer reviews every change. Hardware claims ("works on the phone") need someone
   who tried it on the phone; say what you tested and how.
 
+## Maintainers
+
+- **Merging:** squash merge, only on the owner's explicit "merge" for that pull request,
+  after `ci` and `dco` are green (AGENTS.md, "Roles & workflow").
+- **Private values stay out of pushes:** a local pre-push hook,
+  [`scripts/pre-push-deny.py`](scripts/pre-push-deny.py), refuses a push whose commits add
+  a value from your own private list: home Wi-Fi names, LAN addresses, carrier and APN,
+  your phone's serial number, private e-mail addresses, whatever you don't want public.
+  The list is yours and never goes into the repo. Install once per clone:
+
+  ```sh
+  install -d out && touch out/publish-deny.txt && chmod 600 out/publish-deny.txt
+  # one fixed string per line (case ignored; blank lines and "#" lines skipped)
+  ln -s ../../scripts/pre-push-deny.py .git/hooks/pre-push
+  scripts/pre-push-deny.py --range origin/main..HEAD     # check by hand: no output = clean
+  ```
+  `out/` is git-ignored (`make clean` deletes it: keep a copy of the list elsewhere).
+  The hook checks each new commit's added lines, new file names and message; not the
+  author, committer and `Signed-off-by:` lines, which carry your name on purpose. A hit
+  names the commit, the file and the list's line number, not the value. No list: a
+  warning, and the push goes ahead. `git push --no-verify` skips it, for a false alarm
+  only.
+
 ## Testing on a real phone
 
 Read the runbook ([docs/flashing-oneplus6.md](docs/flashing-oneplus6.md)) completely

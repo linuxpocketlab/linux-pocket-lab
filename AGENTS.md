@@ -32,6 +32,8 @@ Nothing important lives only in a chat.
 - **Planning chat (Claude; may read the repo, no shell):** research, decisions, ADR drafts
   and task prompts. It does not edit the repo unless the owner asks; its decisions arrive
   as prompts or ADR text. Its edits are left uncommitted for the builder to review and commit.
+  Its handoff (how we work, parked decisions, its starting prompt):
+  `docs/notes/planning-handoff.md`.
 - **Builder agent (this session type):** the only writer. Code, builds, tests,
   commits and pushes.
 - **Agent on the phone** (ADR 0020; its manual is in
@@ -42,8 +44,12 @@ Nothing important lives only in a chat.
   (and TASKS.md), then commit and push.
 - **ADRs written by agents are "proposed"** until the owner accepts them. Don't build
   big work on a proposed ADR without asking.
-- **Commit small, push after each commit.** `main` must always build and pass `make test`.
-  Parallel agents (later): one branch/worktree per task, merged via PR once CI exists.
+- **Commit small, push after each commit**, on a branch: one branch (or worktree) per
+  task, ending in a pull request whose description is the session report. `main` must
+  always build and pass `make test`.
+- **Merging: only on the owner's explicit "merge" for that pull request** (squash merge,
+  after the `ci` and `dco` checks are green). Never merge on your own judgement, and an
+  OK for one PR is not an OK for the next.
 - **Ask first** before anything destructive or outside the repo: deleting data, Docker
   volumes/images of other projects, host config changes, new dependencies or services.
 - **Decisions made outside the repo** (chat, call) must end up in an ADR or STATUS.md —
@@ -77,7 +83,8 @@ image/             everything that becomes the OS image
     etc/tmux.conf, etc/xdg/foot/foot.ini
 scripts/           build-image.sh (debos native or container, ADR 0008), host-setup.sh, run-vm.sh,
                    sync-overlay.sh (overlay onto a running system, with backup),
-                   fetch-pinned.sh (our copies of pinned Mobian packages, ADR 0013)
+                   fetch-pinned.sh (our copies of pinned Mobian packages, ADR 0013),
+                   pre-push-deny.py (maintainers' pre-push hook: no private values; CONTRIBUTING)
 tests/smoke.sh     boots the VM headless and runs smoke checks
 tests/smoke-arm64.sh  arm64 boot check (make test-arm64; slow, not part of make test)
 tests/check-oneplus6.py  checks the OnePlus 6 artifacts without a phone (make check-oneplus6)

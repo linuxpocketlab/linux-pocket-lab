@@ -165,3 +165,10 @@ and `ssh pair` over real USB; nothing of the build machine on it (its key refuse
   time with the RTC at 2020 and no internet (`run-vm.sh --no-clock`): the first boot's
   files are dated at the build, the journal says the clock was advanced to it.
   `check-oneplus6` checks the file.
+
+**On a phone, the first public release** (2026-12-07, `cabebfa` from CI's release
+assets, runbook "Real-phone log"): the clock started at `/usr/lib/clock-epoch` (the
+build time) on both boots, before any time sync; the time-zone step came after the admin
+password (the owner kept UTC with Enter, then `phonectl timezone` without the admin
+password); PIN, admin password, Wi-Fi without root, `ssh import` and `ssh pair` over USB
+as before; nothing of a build machine on it.
