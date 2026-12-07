@@ -68,9 +68,13 @@ human's. Forgot it? `git commit --amend -s` (last commit) or
 ## Maintainers
 
 - **Merging:** squash merge, only on the owner's explicit "merge" for that pull request,
-  after `ci` and `dco` are green (AGENTS.md, "Roles & workflow").
+  after `ci` and `dco` are green (AGENTS.md, "Roles & workflow"). Always with your GitHub
+  no-reply address set as the merge commit's author:
+  `gh pr merge N --squash --author-email "$(git config lpl.email)"`. GitHub makes the
+  merge commit itself and otherwise may use another address from your account.
 - **Private values stay out of pushes:** a local pre-push hook,
-  [`scripts/pre-push-deny.py`](scripts/pre-push-deny.py), refuses a push whose commits add
+  [`scripts/pre-push-deny.py`](scripts/pre-push-deny.py), refuses a push whose commits
+  carry an author or committer address other than your GitHub no-reply address, or add
   a value from your own private list: home Wi-Fi names, LAN addresses, carrier and APN,
   your phone's serial number, private e-mail addresses, whatever you don't want public.
   The list is yours and never goes into the repo. Install once per clone:
@@ -79,13 +83,15 @@ human's. Forgot it? `git commit --amend -s` (last commit) or
   install -d out && touch out/publish-deny.txt && chmod 600 out/publish-deny.txt
   # one fixed string per line (case ignored; blank lines and "#" lines skipped)
   ln -s ../../scripts/pre-push-deny.py .git/hooks/pre-push
+  git config lpl.email <ID+login>@users.noreply.github.com   # the only address allowed
   scripts/pre-push-deny.py --range origin/main..HEAD     # check by hand: no output = clean
   ```
   `out/` is git-ignored (`make clean` deletes it: keep a copy of the list elsewhere).
-  The hook checks each new commit's added lines, new file names and message; not the
-  author, committer and `Signed-off-by:` lines, which carry your name on purpose. A hit
-  names the commit, the file and the list's line number, not the value. No list: a
-  warning, and the push goes ahead. `git push --no-verify` skips it, for a false alarm
+  The hook checks each new commit's author and committer address (only `lpl.email`; not
+  set: the push stops) and its added lines, new file names and message against the list;
+  not `Signed-off-by:` lines, nor `Co-authored-by:` lines with `lpl.email` or Claude's
+  address, which carry your name on purpose. A hit names the commit, the file and the
+  list's line number, not the value. No list: a warning, and the address check still runs. `git push --no-verify` skips it, for a false alarm
   only.
 
 ## Testing on a real phone

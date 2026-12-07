@@ -50,6 +50,12 @@ Nothing important lives only in a chat.
 - **Merging: only on the owner's explicit "merge" for that pull request** (squash merge,
   after the `ci` and `dco` checks are green). Never merge on your own judgement, and an
   OK for one PR is not an OK for the next.
+- **Only the owner's GitHub no-reply address in commits** (author and committer). Merge
+  with it set explicitly: `gh pr merge N --squash --author-email "$(git config lpl.email)"`
+  (GitHub makes the merge commit and may otherwise take another address from the
+  account); after the merge, check the merge commit's author. Never write any other
+  address of the owner into the repo, a commit, a PR or a log. The pre-push hook enforces
+  it for pushes (`lpl.email`; CONTRIBUTING, "Maintainers").
 - **Ask first** before anything destructive or outside the repo: deleting data, Docker
   volumes/images of other projects, host config changes, new dependencies or services.
 - **Decisions made outside the repo** (chat, call) must end up in an ADR or STATUS.md —
@@ -84,7 +90,8 @@ image/             everything that becomes the OS image
 scripts/           build-image.sh (debos native or container, ADR 0008), host-setup.sh, run-vm.sh,
                    sync-overlay.sh (overlay onto a running system, with backup),
                    fetch-pinned.sh (our copies of pinned Mobian packages, ADR 0013),
-                   pre-push-deny.py (maintainers' pre-push hook: no private values; CONTRIBUTING)
+                   pre-push-deny.py (maintainers' pre-push hook: no private values, only the
+                   no-reply address as author/committer; CONTRIBUTING)
 tests/smoke.sh     boots the VM headless and runs smoke checks
 tests/smoke-arm64.sh  arm64 boot check (make test-arm64; slow, not part of make test)
 tests/check-oneplus6.py  checks the OnePlus 6 artifacts without a phone (make check-oneplus6)
