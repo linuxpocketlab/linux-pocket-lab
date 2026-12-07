@@ -49,7 +49,10 @@ Nothing important lives only in a chat.
   always build and pass `make test`.
 - **Merging: only on the owner's explicit "merge" for that pull request** (squash merge,
   after the `ci` and `dco` checks are green). Never merge on your own judgement, and an
-  OK for one PR is not an OK for the next.
+  OK for one PR is not an OK for the next. Docs-only PRs are cheap: `ci` skips the image
+  build and `make test` for them and is green in seconds (`scripts/ci-scope.sh`). Admin
+  merges (`--admin`, past the checks) stay for emergencies, on the owner's word, and are
+  named in the session report.
 - **Only the owner's GitHub no-reply address in commits** (author and committer). Merge
   with it set explicitly: `gh pr merge N --squash --author-email "$(git config lpl.email)"`
   (GitHub makes the merge commit and may otherwise take another address from the
@@ -93,7 +96,8 @@ scripts/           build-image.sh (debos native or container, ADR 0008), host-se
                    sync-overlay.sh (overlay onto a running system, with backup),
                    fetch-pinned.sh (our copies of pinned Mobian packages, ADR 0013),
                    pre-push-deny.py (maintainers' pre-push hook: no private values, only the
-                   no-reply address as author/committer; CONTRIBUTING)
+                   no-reply address as author/committer; CONTRIBUTING),
+                   ci-scope.sh (ci.yml: is a pull request docs-only?)
 tests/smoke.sh     boots the VM headless and runs smoke checks
 tests/smoke-arm64.sh  arm64 boot check (make test-arm64; slow, not part of make test)
 tests/check-oneplus6.py  checks the OnePlus 6 artifacts without a phone (make check-oneplus6)
@@ -103,7 +107,8 @@ tests/netconsole.sh  netconsole over a fake USB controller to a listener (run in
 tests/modem.sh     mobile data, SMS, SIM PIN against a virtual / mock modem (fake-modem.py)
 tests/vm-hotplug.py  plugs/unplugs the VM's 2nd display (run in the VM, see the file)
 Makefile           all entry points (`make help`)
-.github/workflows/ ci.yml: image + `make test` on push/PR to main (KVM runner); arm64.yml: weekly
+.github/workflows/ ci.yml: image + `make test` on push/PR to main (KVM runner; docs-only PRs:
+                   only docs/architecture/check.py); arm64.yml: weekly
                    (arm64 QEMU test + OnePlus 6 release image build/check) + manual (also the
                    first-boot image; start by hand before flashing); dco.yml: sign-off on
                    every PR commit. Fork PRs: no secrets, read-only token (CONTRIBUTING.md)

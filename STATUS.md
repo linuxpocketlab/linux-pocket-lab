@@ -21,7 +21,7 @@ the private development archive; "session N" and commit hashes in older docs poi
   `phonectl status --json`. The phone's `cabebfa` doesn't yet: the next flash brings it.
 - **Tests:** `make test` 312/312 (dev VM), `make test-release` 27/27 (the release VM's
   first start, without SSH), `make test-arm64` 12/12; CI runs `make test` on every pull
-  request.
+  request that isn't docs-only (those: the map's check only, seconds).
 
 ## What works (on the phone)
 

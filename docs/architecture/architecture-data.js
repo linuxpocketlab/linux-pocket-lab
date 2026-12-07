@@ -1332,12 +1332,12 @@ window.LPL = {
       "group": "ci",
       "status": "done",
       "title": "ci.yml",
-      "summary": "On every push/PR to main: builds the amd64 image with KVM and runs `make test` (~4 min). Skips docs-only pushes; every PR runs (required checks `ci` and `dco`).",
+      "summary": "On every push/PR to main: builds the amd64 image with KVM and runs `make test` (~4 min). Skips docs-only pushes; on a docs-only PR the `ci` job only runs check.py and is green in seconds (scripts/ci-scope.sh; required checks `ci` and `dco`).",
       "details": [
         "Safe for pull requests from forks: no secrets, read-only token not kept in the checkout, never pull_request_target.",
         "dco.yml: every commit of a pull request needs a Signed-off-by line (ADR 0006)."
       ],
-      "files": [".github/workflows/ci.yml", ".github/workflows/dco.yml"],
+      "files": [".github/workflows/ci.yml", ".github/workflows/dco.yml", "scripts/ci-scope.sh"],
       "adrs": []
     },
     {

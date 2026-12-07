@@ -57,7 +57,8 @@ human's. Forgot it? `git commit --amend -s` (last commit) or
 ## Pull requests and CI
 
 - CI builds the VM image and runs `make test` on every pull request
-  (`.github/workflows/ci.yml`, check `ci`); `dco.yml` checks the sign-offs (check `dco`).
+  (`.github/workflows/ci.yml`, check `ci`); a docs-only one (only `*.md` and `docs/`,
+  nothing under `image/`) gets only the architecture map's check, in seconds; `dco.yml` checks the sign-offs (check `dco`).
   Both are required to merge into `main`, and both run without secrets and with a
   read-only token; a maintainer approves the workflow runs of outside contributors.
 - The slow arm64 and OnePlus 6 builds (`arm64.yml`) run weekly on `main` and by hand by
