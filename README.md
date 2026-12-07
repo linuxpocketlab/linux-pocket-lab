@@ -150,6 +150,7 @@ On the OnePlus 6 (details and progress: [TASKS.md](TASKS.md), "Known issues at l
   card comes back by itself.
 - **USB link to the laptop:** it dropped once and left the phone unable to suspend (the
   screen goes dark, the phone stays awake); a restart fixes it, another laptop port helped.
+  Newer builds say "Phone can't sleep" when this happens.
 
 Also: no screen rotation, no disk encryption yet, receive-only SMS, and Ctrl / Alt on the
 on-screen keyboard only with its first layer (`!` and `?` are ⇧ 1 and ⇧ .).

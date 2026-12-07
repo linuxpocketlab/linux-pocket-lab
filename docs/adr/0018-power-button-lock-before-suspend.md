@@ -244,3 +244,27 @@ user / system / default); `power status` says where the setting comes from
 waiter; `off` stops it counting at its next look. `sleep` is in the default
 `quick_tiles` (`wifi,bt,data,sleep,kbd`). Five tiles were wider than the phone's 432
 logical px ("Bluetooth" the widest): the panel lays tiles out four to a row now.
+
+## Note 2026-12-07: a failing automatic suspend is reported (owner; mechanism by the builder)
+
+**Context:** after a USB drop the OnePlus 6's `dwc3` refused every suspend (`failed to
+suspend: error -11`) until a restart. Nothing said so: the screen was dark, the waiter
+asked again after each attempt and the battery drained.
+
+**Decision (owner):** the phone never drains silently. **Detect and report only**: no
+recovery action (no driver rebind, no new root path). Root cause and recovery are a later
+task (TASKS).
+
+**How:**
+- `systemctl suspend` succeeds whether or not the phone then sleeps, and `sleep-hook.sh
+  post` runs after a failed attempt too. What tells them apart is the kernel's
+  `/sys/power/suspend_stats/success`, read before the waiter asks and after the attempt
+  (`power resumed`, or the waiter after 60 s without a sign of one). Readable without
+  root; `phone` can't read the journal.
+- The reason comes from the same counters: the failing device, step and error, "programs
+  did not freeze", "the suspend never started", `sudo`'s message if the request was
+  refused, else none.
+- Two failures in a row: a critical notification "Phone can't sleep" (once per streak),
+  `suspend_failing` in `phonectl power status`. Any suspend that works (also a manual
+  one) clears both. State in `$XDG_RUNTIME_DIR`, gone at a restart.
+- The waiter keeps asking after each delay, as before.

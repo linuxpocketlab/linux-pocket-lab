@@ -18,7 +18,7 @@ the private development archive; "session N" and commit hashes in older docs poi
 - **Which image:** images built from now on say it: `IMAGE_ID`, `IMAGE_VERSION` (commit,
   `-dirty`) and `BUILD_ID` (CI run, else `local`) in os-release, `image` in
   `phonectl status --json`. The phone's `cabebfa` doesn't yet: the next flash brings it.
-- **Tests:** `make test` 309/309 (dev VM), `make test-release` 27/27 (the release VM's
+- **Tests:** `make test` 312/312 (dev VM), `make test-release` 27/27 (the release VM's
   first start, without SSH), `make test-arm64` 12/12; CI runs `make test` on every pull
   request.
 
@@ -47,7 +47,9 @@ One line each in the README ("Known issues") and in [TASKS.md](TASKS.md) ("Known
 at launch"), with what is known about each further up in TASKS.
 
 New (2026-12-07): after a USB drop the phone's USB controller refused every suspend until
-a restart (TASKS, "USB stuck after a drop").
+a restart (TASKS, "USB stuck after a drop"). A suspend that keeps failing is now reported
+("Phone can't sleep", `suspend_failing` in `phonectl power status`; ADR 0018 note), not
+repaired; VM-tested, not on the phone yet. Cause and recovery are open.
 
 ## Workflow
 
@@ -57,10 +59,17 @@ that keeps private values out (CONTRIBUTING). Planning chat: `docs/notes/plannin
 
 ## Next
 
-1. Fix the two microphone bugs with something in the headphone jack (TASKS, Audio).
-2. A separate user account for agents on the phone, before agents run unattended
-   (ADR 0020; no SMS access, no `su`).
-3. Track the CrashDump resets with netconsole on a development image (TASKS).
-4. Smaller items in TASKS: `schedutil`, wake on SMS, rotation, CJK fonts; after that the
-   app sandbox together with the first messenger ([proposal](docs/proposals/app-sandbox.md)).
-5. Move the backlog from TASKS.md to GitHub Issues as people start using them.
+In the agreed order (2026-12-07, [planning handoff](docs/notes/planning-handoff.md)):
+
+1. Daily use of the public release (`cabebfa`) for a few days; the owner collects remarks.
+2. A separate user account for agents on the phone, with an ADR first, before agents run
+   unattended (ADR 0020; no SMS access, no `su`).
+3. User-layer backup to the user's own repo: the planning chat writes the spec, then a
+   builder session (TASKS, "After launch").
+4. The first messenger together with app sandbox v1
+   ([proposal](docs/proposals/app-sandbox.md)).
+
+Later (TASKS): the two microphone bugs with something in the headphone jack; the CrashDump
+resets, tracked with netconsole on a development image; push-to-talk; dock mode; the USB
+drop's cause and recovery; `schedutil`, wake on SMS, rotation, CJK fonts; the backlog to
+GitHub Issues as people start using them.

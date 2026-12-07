@@ -1052,14 +1052,17 @@ NOTIFY_USAGE = ("usage: phonectl notify [--urgency low|normal|critical] [--] TIT
 URGENCY = {"low": 0, "normal": 1, "critical": 2}
 
 
-def notify_send(title, body="", urgency="normal"):
-    """Show a notification; returns its id. The body is plain text (markup escaped)."""
+def notify_send(title, body="", urgency="normal", or_die=True):
+    """Show a notification; returns its id (None if it can't and not or_die). The body is
+    plain text (markup escaped)."""
     r = run(["busctl", "--user", "call", "--",
              "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
              "org.freedesktop.Notifications", "Notify", "susssasa{sv}i",
              "phonectl", "0", "", title, html.escape(body, quote=False),
              "0", "1", "urgency", "y", str(URGENCY[urgency]), "-1"], capture=True)
     if r.returncode != 0:
+        if not or_die:
+            return None
         die(f"notify failed: {r.stderr.strip()}")
     return int(r.stdout.split()[1])      # reply: "u ID"
 
@@ -1459,7 +1462,8 @@ def cmd_setup(args):
 # lpl-sleep.service locks (sleep-hook.sh). Locked + dark on battery for suspend_delay s:
 # suspend (below, "suspend when locked").
 
-RESUMED = Path("/run/lpl-resumed")    # boot-clock seconds of the last resume
+# boot-clock seconds of the last resume, or of a suspend that failed (sleep-hook.sh post)
+RESUMED = Path(os.environ.get("LPL_RESUMED", "/run/lpl-resumed"))    # env: tests
 SCREEN_CONF = HOME / ".cache/lpl-screen.conf"   # the sway config includes it (screen_conf)
 POWER_USAGE = ("usage: phonectl power button | blank | wake | status [--json]\n"
                "       phonectl power inhibit [--why TEXT] -- COMMAND [ARG...]\n"
@@ -1639,7 +1643,120 @@ def autosuspend_start():
 
 
 def autosuspend_log(text):
-    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}", flush=True)
+    AUTOSUSPEND_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(AUTOSUSPEND_LOG, "a") as log:      # also from `power resumed`
+        log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
+
+
+# A failing automatic suspend (ADR 0018, note 2026-12-07): asked for, and the kernel's
+# success counter didn't go up. `systemctl suspend` succeeds either way, and the sleep
+# hook's post runs after a failed attempt too. Detect and report only, no recovery.
+SUSPEND_STATS = Path(os.environ.get("LPL_SUSPEND_STATS", "/sys/power/suspend_stats"))
+SUSPEND_STATE = RUN_DIR / "lpl-suspend.json"     # gone at a restart, as the counters are
+SUSPEND_FAILS = 2             # in a row: then it is failing (notification, status)
+DEVICE_STEPS = ("failed_prepare", "failed_suspend", "failed_suspend_late",
+                "failed_suspend_noirq")
+
+
+def suspend_stats():
+    """The kernel's suspend counters (readable without root), or None without them."""
+    stats = {}
+    for name in ("success", "fail", "failed_freeze", *DEVICE_STEPS):
+        value = read(SUSPEND_STATS / name) or ""
+        stats[name] = int(value) if value.isdigit() else None
+    if stats["success"] is None:
+        return None
+    return {name: value or 0 for name, value in stats.items()}
+
+
+def suspend_reason(before, now):
+    """Why it failed, as far as the counters say, or None. last_failed_dev keeps older
+    failures: it counts only if a device step failed this time."""
+    if now["fail"] <= before["fail"]:
+        return "the suspend never started"
+    if now["failed_freeze"] > before["failed_freeze"]:
+        return "programs did not freeze"
+    if any(now[step] > before[step] for step in DEVICE_STEPS):
+        dev, step, errno = (read(SUSPEND_STATS / f"last_failed_{k}")
+                            for k in ("dev", "step", "errno"))
+        if dev:
+            return f"{dev}: {step or 'suspend'} failed (error {errno or '?'})"
+    return None
+
+
+@contextlib.contextmanager
+def suspend_state():
+    """SUSPEND_STATE as a dict, locked, written back."""
+    with open(RUN_DIR / "lpl-suspend.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            state = dict(json.loads(SUSPEND_STATE.read_text()))
+        except (OSError, ValueError, TypeError):
+            state = {}
+        yield state
+        tmp = SUSPEND_STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state))
+        tmp.replace(SUSPEND_STATE)
+
+
+def suspend_cleared(state):
+    """A suspend worked: the failing streak is over, its notification goes."""
+    notice = state.get("notice")
+    # only in the session that showed it: notification IDs start again with mako
+    if notice and notice.get("sway") == session_env().get("SWAYSOCK"):
+        run(["makoctl", "dismiss", "-n", str(notice["id"])], capture=True)
+    if state.get("count"):
+        autosuspend_log(f"suspend works again (after {state['count']} failed)")
+    state.clear()
+
+
+def suspend_asked():
+    """Just before the waiter asks for a suspend: remember the counters."""
+    now = suspend_stats()
+    if now is None:
+        return
+    with suspend_state() as state:
+        if state.get("last") and now["success"] > state["last"]["success"]:
+            suspend_cleared(state)
+        state["asked"] = now
+
+
+def suspend_judge(error=None):
+    """After an attempt (the sleep hook's post, or no sign of one for RESUME_WAIT, or
+    `error` from asking): a suspend since the last look ends a failing streak; one the
+    waiter asked for without it failed."""
+    with suspend_state() as state:
+        now = suspend_stats()
+        if now is None:
+            return
+        asked = state.pop("asked", None)
+        before = asked or state.get("last")
+        if before and now["success"] > before["success"]:
+            return suspend_cleared(state)
+        if not asked:
+            return
+        count = state["count"] = state.get("count", 0) + 1
+        state.setdefault("since", int(time.time()))
+        reason = state["reason"] = error or suspend_reason(asked, now)
+        state["last"] = now
+        autosuspend_log(f"suspend failed ({count} in a row): {reason or 'no reason given'}")
+        if count >= SUSPEND_FAILS and not state.get("notice"):     # once per streak
+            body = (f"{reason}\n" if reason else "") + \
+                "It stays awake and drains the battery. A restart may help."
+            nid = notify_send("Phone can't sleep", body, "critical", or_die=False)
+            if nid is not None:                       # else: try again at the next one
+                state["notice"] = {"id": nid, "sway": session_env().get("SWAYSOCK")}
+
+
+def suspend_failing():
+    """{since, count, reason} while automatic suspends keep failing, else None."""
+    try:
+        state = json.loads(SUSPEND_STATE.read_text())
+        if state["count"] < SUSPEND_FAILS:
+            return None
+        return {key: state[key] for key in ("since", "count", "reason")}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def autosuspend_wait():
@@ -1659,17 +1776,21 @@ def autosuspend_wait():
             _, delay = autosuspend_settings()
             now = time.monotonic()
             if read(RESUMED) != resumed:         # woken, the screen still off: again
+                if asked is not None:
+                    suspend_judge()              # woken, or it didn't suspend
                 resumed, since, asked = read(RESUMED), now, None
             elif asked is not None and now - asked >= RESUME_WAIT:
-                since, asked = now, None         # asked, but it didn't suspend
+                suspend_judge()                  # no sign of an attempt
+                since, asked = now, None
             if asked is None:
                 if autosuspend_blocker():
                     since = now                  # the delay counts once nothing blocks
                 elif now - since >= delay:
                     autosuspend_log(f"suspend: locked, screen off, on battery for {delay} s")
+                    suspend_asked()
                     r = run(["sudo", "-n", "/usr/bin/systemctl", "suspend"], capture=True)
                     if r.returncode != 0:
-                        autosuspend_log(f"can't suspend: {r.stderr.strip() or r.returncode}")
+                        suspend_judge(f"can't suspend: {r.stderr.strip() or r.returncode}")
                         return
                     asked = now
             time.sleep(min(5, max(0.5, delay / 4)))
@@ -1785,6 +1906,7 @@ def power_status():
             "suspend_when_locked": on, "suspend_delay": delay,
             "suspend_when_locked_from": setting_source("suspend_when_locked"),
             "autosuspend_waiting": autosuspend_waiting(),
+            "suspend_failing": suspend_failing(),
             "inhibitors": inhibitors()}
 
 
@@ -1851,6 +1973,11 @@ def cmd_power(args):
               + ((f" (waiting: {blocker})" if (blocker := autosuspend_blocker()) else " (counting)")
                  if st["autosuspend_waiting"] else "")
               + f" [{SOURCE_TEXT[st['suspend_when_locked_from']]}; phonectl sleep on|off]")
+        if failing := st["suspend_failing"]:
+            since = time.strftime("%H:%M", time.localtime(failing["since"]))
+            print(f"suspend FAILING: {failing['count']} times in a row since {since}"
+                  + (f": {failing['reason']}" if failing["reason"] else "")
+                  + " (a restart may help)")
         for i in st["inhibitors"]:
             since = time.strftime("%H:%M", time.localtime(i["since"])) if "since" in i else "?"
             print(f"inhibited by: {i.get('why')} (pid {i.get('pid')}, since {since})")
@@ -1868,6 +1995,7 @@ def cmd_power(args):
                 screen_on()          # Power's release then finds it on: just_resumed
             else:
                 autosuspend_start()  # dark, woken by other than Power: it sleeps again
+            suspend_judge()          # last: the screen first; also after a manual suspend
         elif sub == "blank":
             power_blank()
         elif not internal_screen()[1]:

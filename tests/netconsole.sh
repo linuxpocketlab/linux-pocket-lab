@@ -13,6 +13,7 @@ L=/tmp/netconsole-listen.py
 NS=lplnc
 CONF=/tmp/nc-device.conf
 OUT=/tmp/nc-out
+SETUP=/tmp/nc-setup.log   # what the setup printed, shown if it fails
 export LPL_DEVICE_CONF=$CONF
 FAILED=0
 pass() { echo "PASS  netconsole: $1"; }
@@ -24,7 +25,7 @@ cleanup() {
   sh "$G" stop >/dev/null 2>&1
   ip netns del $NS 2>/dev/null
   modprobe -r netconsole g_ether dummy_hcd 2>/dev/null
-  rm -rf "$OUT" "$CONF"
+  rm -rf "$OUT" "$CONF" "$SETUP"
 }
 trap cleanup EXIT
 
@@ -39,12 +40,15 @@ printf 'internal_output=Virtual-1\nnetconsole=off\n' > $CONF
 # gadget again after dummy_hcd was reloaded (tests/usb-gadget.sh ran before) fails now
 # and then in the VM ("kobject_add_internal failed for usb0 ... parent: net"; seen in
 # plain start / stop cycles too, without netconsole or a namespace): then once more.
+setup_output() { echo "--- setup"; cat $SETUP; echo "--- dmesg"; dmesg | tail -n 40; }
 up=
-for _ in 1 2 3; do
-  modprobe dummy_hcd && modprobe g_ether && sh "$G" start >/dev/null 2>&1 && { up=1; break; }
-  sh "$G" stop >/dev/null 2>&1; modprobe -r g_ether dummy_hcd; sleep 0.5
+: > $SETUP
+for try in 1 2 3; do
+  echo "try $try" >> $SETUP
+  { modprobe dummy_hcd && modprobe g_ether && sh "$G" start; } >> $SETUP 2>&1 && { up=1; break; }
+  { sh "$G" stop; modprobe -r g_ether dummy_hcd; } >> $SETUP 2>&1; sleep 0.5
 done
-[ -n "$up" ] || { fail "set up dummy_hcd + gadget"; exit 1; }
+[ -n "$up" ] || { fail "set up dummy_hcd + gadget"; setup_output; exit 1; }
 for _ in $(seq 25); do [ -e /sys/class/net/usb0 ] && break; sleep 0.2; done
 host=$(tr -d '\0' < /sys/kernel/config/usb_gadget/lpl/functions/ecm.usb0/host_addr)
 HIF=
@@ -52,7 +56,7 @@ for _ in $(seq 25); do
   for i in /sys/class/net/*; do [ "$(cat "$i/address")" = "$host" ] && HIF=${i##*/}; done
   [ -n "$HIF" ] && break; sleep 0.2
 done
-[ -e /sys/class/net/usb0 ] && [ -n "$HIF" ] || { fail "usb0 and its host side ($host)"; exit 1; }
+[ -e /sys/class/net/usb0 ] && [ -n "$HIF" ] || { fail "usb0 and its host side ($host)"; setup_output; exit 1; }
 ip link set usb0 up && ip addr add 10.66.0.1/24 dev usb0
 ip netns add $NS && ip link set "$HIF" netns $NS \
   && ip -n $NS addr add 10.66.0.9/24 dev "$HIF" && ip -n $NS link set "$HIF" up \

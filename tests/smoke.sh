@@ -745,7 +745,8 @@ fake "cd $FAKE/state; : > sudo.log; phonectl suspend && phonectl power restart &
 # Suspend when locked (ADR 0018): a made-up battery and USB port, the stand-in sudo for
 # the suspend, a 2 s delay. nsusp: how many suspends were asked for. dark: lock + screen off.
 devconf 's/^suspend_delay=.*/suspend_delay=2/'
-PS="export LPL_POWER_SUPPLY=/tmp/lpl-ps; F=/tmp/lpl-ps; nsusp() { grep -c 'systemctl suspend' $FAKE/state/sudo.log; }
+# LPL_SUSPEND_STATS doesn't exist here: these never-answered requests aren't judged.
+PS="export LPL_POWER_SUPPLY=/tmp/lpl-ps LPL_SUSPEND_STATS=/tmp/lpl-ss LPL_RESUMED=/tmp/lpl-resumed; F=/tmp/lpl-ps; nsusp() { grep -c 'systemctl suspend' $FAKE/state/sudo.log; }
   supply() { echo \$1 > \$F/bat/status; echo \$2 > \$F/usb/online; }; dark() { phonectl power blank >/dev/null; }
   waiting() { sleep 0.6; phonectl power status --json | python3 -c 'import json,sys; sys.exit(not json.load(sys.stdin)[\"autosuspend_waiting\"])'; }"
 fake "$PS; mkdir -p \$F/bat \$F/usb && echo Battery > \$F/bat/type && echo USB > \$F/usb/type && supply Discharging 0
@@ -773,10 +774,10 @@ IRQ="I=/tmp/lpl-irq; mkdir -p \$I/power \$I/kernel/irq/180 \$I/kernel/irq/77
   screen() { phonectl power status --json | python3 -c \"import json,sys; sys.exit(json.load(sys.stdin)['screen'] != '\$1')\"; }"
 fake "$PS; $IRQ; : > $FAKE/state/sudo.log; dark && resumed 77 && screen off && waiting && resumed '' && screen off && waiting \
   && resumed 180 && screen on && ! waiting" \
-  && "${ROOT[@]}" "cut -d' ' -f1 /proc/uptime > /run/lpl-resumed" \
+  && "${SSH[@]}" "cut -d' ' -f1 /proc/uptime > /tmp/lpl-resumed" \
   && fake "$PS; $IRQ; phonectl power button && screen on && sleep 2.5 && phonectl power button && screen off; r=\$?; phonectl power wake; rm -rf \$I; exit \$r" \
   && pass "after a resume: woken by Power, screen on (its release doesn't blank); by anything else, dark" || fail "power resumed (wake source)"
-"${ROOT[@]}" 'rm -f /run/lpl-resumed'
+"${SSH[@]}" 'rm -f /tmp/lpl-resumed'
 fake "$PS; : > $FAKE/state/sudo.log; (phonectl power inhibit --why smoke-job -- sleep 7 >/dev/null 2>&1 &); sleep 0.5
   phonectl power status --json | python3 -c 'import json,sys; i=json.load(sys.stdin)[\"inhibitors\"]; sys.exit(not (len(i) == 1 and i[0][\"why\"] == \"smoke-job\" and i[0][\"command\"] == \"sleep 7\"))' \
   && phonectl power status | grep -q '^inhibited by: smoke-job' && dark && sleep 4 && [ \$(nsusp) = 0 ] \
@@ -786,6 +787,30 @@ fake "$PS; phonectl power inhibit -- sh -c 'phonectl power status --json | grep 
   && [ -z \"\$(phonectl power status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"inhibitors\"] or \"\")')\" ] \
   && ! phonectl power inhibit sleep 1 2>/dev/null && ! phonectl power inhibit -- /nonexistent 2>/dev/null" \
   && pass "power inhibit: exit status passed on, gone after the command, usage checked" || fail "power inhibit (exit status)"
+# A failing automatic suspend (the stand-in answers like the OnePlus 6 with its USB stuck,
+# 2026-12-07): nothing after one; after two the notification and suspend_failing; still one
+# notification and one request per delay after more; a good suspend clears both.
+SS="SS=/tmp/lpl-ss; rm -rf \$SS \$XDG_RUNTIME_DIR/lpl-suspend.json ~/.cache/lpl-autosuspend.log; mkdir -p \$SS
+  for n in success fail failed_freeze failed_prepare failed_suspend failed_suspend_late failed_suspend_noirq; do echo 0 > \$SS/\$n; done
+  asks() { for i in \$(seq 60); do [ \$(nsusp) -ge \$1 ] && { sleep 0.7; return; }; sleep 0.25; done; return 1; }
+  notices() { makoctl list | grep -c \"Phone can't sleep\"; }
+  failing() { phonectl power status --json | python3 -c \"import json,sys; f=json.load(sys.stdin)['suspend_failing']; sys.exit(not (\$1))\"; }"
+fake "$PS; $SS; : > $FAKE/state/sudo.log; echo fail > $FAKE/state/suspend; phonectl notify dismiss --all
+  dark && asks 1 && [ \$(nsusp) = 1 ] && failing 'f is None' && [ \$(notices) = 0 ] \
+  && asks 2 && [ \$(notices) = 1 ] && failing 'f[\"count\"] == 2 and f[\"since\"] > 0 and f[\"reason\"] == \"a600000.usb: suspend failed (error -11)\"' \
+  && asks 4 && [ \$(notices) = 1 ] && failing 'f[\"count\"] >= 4' && n=\$(nsusp) && sleep 5 && [ \$((\$(nsusp) - n)) -le 2 ] \
+  && phonectl power status | grep -q '^suspend FAILING: .*a600000.usb' \
+  && grep -q 'suspend failed (2 in a row): a600000.usb' ~/.cache/lpl-autosuspend.log \
+  && echo ok > $FAKE/state/suspend && asks \$((\$(nsusp) + 1)) && failing 'f is None' && [ \$(notices) = 0 ] \
+  && grep -q 'suspend works again' ~/.cache/lpl-autosuspend.log; r=\$?; phonectl power wake; rm -f $FAKE/state/suspend; exit \$r" \
+  && pass "failing suspend: notified once after two, suspend_failing in power status; cleared by a good one" \
+  || fail "failing suspend (notification / status / cleared)"
+# Refused (no sudo rule): the waiter ends; the second screen-off makes it two.
+fake "$PS; $SS; : > $FAKE/state/sudo.log; : > $FAKE/state/sudo-fail
+  dark && asks 1 && ! waiting && failing 'f is None' && phonectl power wake && dark && asks 2 && ! waiting \
+  && failing 'f[\"count\"] == 2 and \"password is required\" in f[\"reason\"]' && [ \$(notices) = 1 ]; r=\$?
+  rm -f $FAKE/state/sudo-fail; phonectl power wake; phonectl notify dismiss --all; rm -rf \$SS \$XDG_RUNTIME_DIR/lpl-suspend.json /tmp/lpl-resumed; exit \$r" \
+  && pass "failing suspend: a refused request counts too" || fail "failing suspend (refused)"
 devconf 's/^suspend_when_locked=.*/suspend_when_locked=no/'
 fake "$PS; : > $FAKE/state/sudo.log; dark && sleep 4 && [ \$(nsusp) = 0 ] && ! waiting; r=\$?; phonectl power wake; exit \$r" \
   && "${SSH[@]}" 'rm -rf /tmp/lpl-ps; mkdir -p ~/.config/lpl && echo suspend_when_locked=yes > ~/.config/lpl/device.conf' \
@@ -1256,6 +1281,11 @@ woke true && state "= 1" \
 sleep 32; python3 tests/qmp.py wake 2>/dev/null
 woke 'echo 1 > /tmp/lpl-ps/usb/online' && state "-ge 2" && N=$(echo "$OUT" | head -1) && sleep 28 && woke true && state "= $N" \
   && pass "suspend when locked: woken dark, suspends again; on USB power stays awake" || fail "suspend when locked (again / USB): $OUT"
+# The real kernel's counters, as phone reads them: those suspends were judged good ones
+# (the state file is written, and empty; read without sway, as above).
+woke "runuser -u phone -- sh -c '[ \$(cat /sys/power/suspend_stats/success) -ge 2 ] && cat /sys/power/suspend_stats/failed_suspend_noirq >/dev/null' && grep -qx '{}' /run/user/\$(id -u phone)/lpl-suspend.json" \
+  && pass "failing suspend: the kernel's suspend_stats readable as phone; real suspends aren't failures" \
+  || fail "failing suspend: real suspend_stats"
 woke 'rm -rf /tmp/lpl-ps' || fail "suspend when locked: clean-up"
 devconf 's/^suspend_delay=.*/suspend_delay=30/; s/^lock_screen_timeout=.*/lock_screen_timeout=30/'
 "${SSH[@]}" sync

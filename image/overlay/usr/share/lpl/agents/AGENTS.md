@@ -58,7 +58,7 @@ source is `/usr/local/bin/phonectl`. Read state as JSON instead of guessing:
 |---|---|
 | system, battery, network, displays, windows | `phonectl status --json` |
 | which image is this? (see "Proposals") | `phonectl status --json` → `image` |
-| screen on? locked? on battery? suspend inhibited? (see "Long jobs") | `phonectl power status --json` |
+| screen on? locked? on battery? suspend inhibited or failing? (see "Long jobs", "The phone can't sleep") | `phonectl power status --json` |
 | battery: current now, average drain (from the charge counter: use this one, `current_ma` is a short-window reading), time left | `phonectl battery --json` |
 | apps | `phonectl app list --json` |
 | terminal font size (change: `phonectl font set N`) | `phonectl font get --json` |
@@ -104,6 +104,19 @@ then suspends once the inhibit ends. `phonectl power status --json` lists the in
   (`phonectl sleep on|off|status --json`, written to `~/.config/lpl/device.conf`).
 - logind's inhibitors (`systemd-inhibit`) don't work for `phone` (polkit grants it
   nothing) and wouldn't hold this off anyway.
+
+## The phone can't sleep
+
+`phonectl power status --json` → `"suspend_failing"`: `null` when fine, else
+`{"since": EPOCH, "count": N, "reason": TEXT or null}`: the last N (2 or more) automatic
+suspends failed, so the phone stays awake with the screen dark and drains the battery.
+The user also gets a "Phone can't sleep" notification, once; a suspend that works clears
+both. Each failure is a line in `~/.cache/lpl-autosuspend.log`.
+
+If you see it set: **tell the user** (what `reason` says, since when) and **suggest a
+restart** (`phonectl power restart`, only when they say so). Don't try to repair it (no
+driver rebind, no `sudo`). Known case: `a600000.usb: suspend failed (error -11)`, the
+USB controller after a USB link dropped (OnePlus 6).
 
 ## What the network can reach
 

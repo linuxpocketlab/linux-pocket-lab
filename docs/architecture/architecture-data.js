@@ -4,9 +4,9 @@
 // Fields, rules and how to update: HOW-TO-UPDATE.md. Then: python3 check.py --write
 window.LPL = {
   "snapshot": {
-    "date": "2026-12-06",
-    "commit": "227bbe1",
-    "label": "session 48: CI release assets, hardening sysctls, the first release image on the phone"
+    "date": "2026-12-07",
+    "commit": "a331d6d",
+    "label": "public repo, the first public release on the phone, image identity, a failing suspend reported"
   },
   "STATUS_INFO": {
     "on-phone": {"label": "Runs on the OnePlus 6", "color": "#3ddc84"},
@@ -230,7 +230,7 @@ window.LPL = {
       "summary": "The development phone: Snapdragon 845, 8 GB RAM, 128 GB. It runs our own image since session 18.",
       "details": [
         "Working: terminal, touch, on-screen keyboard, Wi-Fi, SSH over USB and Wi-Fi, battery, speaker, browser, lock + power button, suspend/resume, quick settings.",
-        "Runs main's image with kernel 6.18.65-1 and the explicit package list (flashed 2026-12-05), plus overlay updates through `make sync TARGET=phone`.",
+        "Runs the first public release (`cabebfa`, flashed 2026-12-07 from its release assets): kernel 6.18.65-1 and the explicit package list.",
         "Flashed with fastboot: boot.img into the boot slot, the root filesystem into userdata (grown on first boot to ~109 GB).",
         "Open: dark screen at power-on (press Power twice), the sound card sometimes missing after a boot (workaround on), an occasional CrashDump reboot."
       ],
@@ -465,7 +465,7 @@ window.LPL = {
       "group": "system",
       "status": "on-phone",
       "title": "Time sync",
-      "summary": "systemd-timesyncd in all images; time zone from the build machine, changed with `phonectl timezone`.",
+      "summary": "systemd-timesyncd in all images; time zone from the build machine (a release phone asks at its first start), changed with `phonectl timezone`. Before the first sync the clock starts at the image's build time.",
       "details": [],
       "files": ["image/rootfs.yaml"],
       "adrs": ["0016", "0019"]
@@ -525,6 +525,7 @@ window.LPL = {
         "`phonectl suspend`, `power restart|off`: through three exact sudo rules, since logind refuses them to `phone` (ADR 0021; polkit, installed for mobile data, grants nothing).",
         "Polish on the phone (session 39): no text-console flash (VT switching locked while asleep), one Power press wakes the screen (the wake IRQ is read), the modem's data path (IPA) no longer wakes it, the USB gadget is reset on unplug. Locked hour: ~28 mA, no self-wake.",
         "The quick settings' Sleep tile (`phonectl sleep on|off`) switches it per user (`suspend_when_locked` in ~/.config/lpl/device.conf); synced to the phone in session 41.",
+        "Two automatic suspends in a row that leave the phone awake: a \"Phone can't sleep\" notification and `suspend_failing` in `phonectl power status`, from the kernel's suspend_stats. Report only, no recovery (VM-tested).",
         "A long press still powers off (logind)."
       ],
       "files": [
@@ -726,7 +727,7 @@ window.LPL = {
         "Ignores taps while the screen is off. If it gets killed, sway stays locked (red) until a new locker asks for the PIN.",
         "After the unlock the keyboard goes back to the window that had it (a tap on the pad used to leave it on the workspace).",
         "Shown with the screen on and no touch or key for `lock_screen_timeout` s (30; 0 = never), it switches the screen off as Power does, so the phone can suspend; not while choosing the first PIN (session 41, VM-tested). A long entry no longer kills it (the dots ellipsize).",
-        "First start of a release image (VM-tested, not on a phone yet): asks for a new PIN (6+ digits) twice and sets it through first-start.py, then unlocks; the terminal then runs `phonectl setup` for the admin (root) password, and nothing else opens until it is set."
+        "First start of a release image (on the phone since 2026-12-06): asks for a new PIN (6+ digits) twice and sets it through first-start.py, then unlocks; the terminal then runs `phonectl setup` for the admin (root) password and the time zone, and nothing else opens until the password is set."
       ],
       "files": ["image/overlay/usr/share/lpl/lock.py", "image/overlay/usr/share/lpl/first-start.py"],
       "adrs": ["0012", "0014", "0022"]
@@ -1182,7 +1183,8 @@ window.LPL = {
       "title": "Git repo = project memory",
       "summary": "Everything an agent needs to continue lives in git: AGENTS.md (entry point), STATUS.md (handoff), TASKS.md, docs/adr/ (decisions), docs/specs/.",
       "details": [
-        "\"If it's not in git, it didn't happen.\" One task per session; STATUS.md updated at the end of each."
+        "\"If it's not in git, it didn't happen.\" One task per session; STATUS.md updated at the end of each.",
+        "Public on GitHub (linuxpocketlab/linux-pocket-lab): a branch and pull request per task, merged only on the owner's \"merge\"."
       ],
       "files": ["AGENTS.md", "STATUS.md", "TASKS.md", "docs/CONTEXT.md", "docs/adr/", "docs/specs/"],
       "adrs": ["0006", "0009", "0011"]
@@ -1237,7 +1239,8 @@ window.LPL = {
       "details": [
         "The OnePlus 6 comes in three variants: first-boot (unlocked), locked (own build, no wayvnc) and release (no SSH key, no password, PIN chosen at first start, machine-id made on the first boot; on the OnePlus 6 since 2026-12-06, flashed from CI's release assets).",
         "release.sh runs last in a release build and fails it if a key, a password or wayvnc slipped in; SSH keys only from root's /etc/ssh/authorized_keys/ (phonectl ssh import | pair).",
-        "first-boot-id.sh runs last in every build: the machine-id is made on the first boot."
+        "first-boot-id.sh runs last in every build: the machine-id is made on the first boot.",
+        "Each image says which one it is: IMAGE_ID, IMAGE_VERSION and BUILD_ID in os-release, `image` in `phonectl status --json`."
       ],
       "files": [
         "image/amd64-vm.yaml",
