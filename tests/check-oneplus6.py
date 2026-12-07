@@ -428,6 +428,18 @@ def check_netconsole(path, release):
           "usb-gadget.sh keeps usb0 at shutdown while netconsole is on")
 
 
+def check_image_identity(path, osr):
+    """Which image this is (image/os-release.sh): IMAGE_ID is the file's name; the commit
+    and the build aren't compared with this checkout (release-assets.sh does, in CI)."""
+    values = dict(l.split("=", 1) for l in osr.splitlines() if "=" in l)
+    name = os.path.basename(path)[:-len(".rootfs.img")]
+    for key, pattern in (("IMAGE_ID", re.escape(name)),
+                         ("IMAGE_VERSION", r"[0-9a-f]{40}(-dirty)?|unknown"),
+                         ("BUILD_ID", r"[0-9]+|local")):
+        value = values.get(key, "")
+        check(re.fullmatch(pattern, value) is not None, f"os-release {key}", value or "missing")
+
+
 def check_rootfs(path, boot, firstboot, release=False):
     print(f"{os.path.basename(path)} ({os.path.getsize(path) / 2**30:.2f} GiB apparent, "
           f"{os.stat(path).st_blocks * 512 / 2**30:.2f} GiB on disk)")
@@ -468,6 +480,7 @@ def check_rootfs(path, boot, firstboot, release=False):
     check('NAME="Linux Pocket Lab"' in osr.splitlines() and "ID=debian" in osr.splitlines()
           and 'PRETTY_NAME="Linux Pocket Lab (Debian ' in osr,
           "os-release: Linux Pocket Lab, ID=debian (ADR 0025)")
+    check_image_identity(path, osr)
     check_firewall(path, kver, builtin)
     check_modem(path)
 

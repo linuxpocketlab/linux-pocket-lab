@@ -16,6 +16,7 @@ import io
 import ipaddress
 import json
 import os
+import platform
 import pwd
 import re
 import select
@@ -364,10 +365,22 @@ def network():
             for i in json.loads(out) if i.get("ifname") != "lo"}
 
 
+def image_info():
+    """Which image this is, as the build wrote it into os-release (image/os-release.sh);
+    None for each value an older image doesn't have."""
+    try:
+        release = platform.freedesktop_os_release()
+    except OSError:
+        release = {}
+    return {"id": release.get("IMAGE_ID"), "version": release.get("IMAGE_VERSION"),
+            "build_id": release.get("BUILD_ID")}
+
+
 def status_dict():
     uptime = read("/proc/uptime")
     return {
         "hostname": os.uname().nodename,
+        "image": image_info(),
         "uptime_s": int(float(uptime.split()[0])) if uptime else None,
         "sway_running": bool(pids("sway")),
         "keyboard_running": bool(pids(KBD)),

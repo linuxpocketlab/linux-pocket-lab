@@ -1,6 +1,9 @@
 {{- $image := or .image "lpl-arm64.img" -}}
 {{- $sshkey := or .sshkey "" -}}
 {{- $timezone := or .timezone "Etc/UTC" -}}
+{{- $imageversion := or .imageversion "unknown" -}}
+{{- $buildid := or .buildid "local" -}}
+{{- $imageid := or .imageid "lpl-arm64" -}}
 # SPDX-License-Identifier: GPL-3.0-or-later
 # debos recipe: Linux Pocket Lab on arm64 in QEMU (-M virt, TCG, direct kernel boot):
 #   the build/boot check before real phones (phase 1). Same root filesystem as amd64-vm.
@@ -18,6 +21,9 @@ actions:
       kernel: linux-image-arm64
       sshkey: '{{ $sshkey }}'
       timezone: '{{ $timezone }}'
+      imageid: '{{ $imageid }}'
+      imageversion: '{{ $imageversion }}'
+      buildid: '{{ $buildid }}'
 
   # after the last package step: what the image came with (phonectl user export, ADR 0020)
   - action: run

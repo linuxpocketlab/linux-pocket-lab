@@ -15,8 +15,11 @@ the private development archive; "session N" and commit hashes in older docs poi
   password; PIN, admin password and time zone at the first start, ADR 0022) and publish
   it as a pre-release `oneplus6-release-<commit>-run<id>` with `SHA256SUMS`; the first
   public one is `oneplus6-release-cabebfa-run47688506682`, the saved known-good set.
-- **Tests:** `make test` 308/308 (dev VM), `make test-release` 26/26 (the release VM's
-  first start, without SSH), `make test-arm64` 11/11; CI runs `make test` on every pull
+- **Which image:** images built from now on say it: `IMAGE_ID`, `IMAGE_VERSION` (commit,
+  `-dirty`) and `BUILD_ID` (CI run, else `local`) in os-release, `image` in
+  `phonectl status --json`. The phone's `cabebfa` doesn't yet: the next flash brings it.
+- **Tests:** `make test` 309/309 (dev VM), `make test-release` 27/27 (the release VM's
+  first start, without SSH), `make test-arm64` 12/12; CI runs `make test` on every pull
   request.
 
 ## What works (on the phone)
@@ -58,6 +61,6 @@ that keeps private values out (CONTRIBUTING). Planning chat: `docs/notes/plannin
 2. A separate user account for agents on the phone, before agents run unattended
    (ADR 0020; no SMS access, no `su`).
 3. Track the CrashDump resets with netconsole on a development image (TASKS).
-4. Smaller items in TASKS: "which image is this?" (commit and CI run in os-release and `phonectl status`), `schedutil`, wake on SMS, rotation, CJK fonts; after that the
+4. Smaller items in TASKS: `schedutil`, wake on SMS, rotation, CJK fonts; after that the
    app sandbox together with the first messenger ([proposal](docs/proposals/app-sandbox.md)).
 5. Move the backlog from TASKS.md to GitHub Issues as people start using them.

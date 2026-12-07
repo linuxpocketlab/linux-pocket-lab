@@ -35,6 +35,11 @@ LC_PAPER=xx_XX.UTF-8 LANG=xx_XX.UTF-8 "${SSHBASE[@]}" -o SendEnv=LANG -o SendEnv
   && pass "SSH: the client's locale isn't taken (C.UTF-8, no locale warnings)" || fail "SSH locale (AcceptEnv, /etc/default/locale)"
 "${SSH[@]}" '. /etc/os-release; [ "$NAME" = "Linux Pocket Lab" ] && [ "$ID" = debian ] && [ "$VARIANT_ID" = lpl ] && case "$PRETTY_NAME" in "Linux Pocket Lab (Debian "*) ;; *) exit 1 ;; esac && [ "$(hostname)" = lpl ] && dpkg-divert --list /usr/lib/os-release | grep -q os-release.debian' \
   && pass "os-release: Linux Pocket Lab (ID debian, diverted), hostname lpl" || fail "os-release / hostname (image/os-release.sh, ADR 0025)"
+# Which image this is (image/os-release.sh): in os-release, and the same in phonectl
+IMAGE=$("${SSH[@]}" '. /etc/os-release; echo "$IMAGE_ID $IMAGE_VERSION $BUILD_ID"')
+[[ $IMAGE =~ ^lpl-amd64\ ([0-9a-f]{40}(-dirty)?|unknown)\ ([0-9]+|local)$ ]] \
+  && "${SSH[@]}" 'phonectl status --json' | python3 -c 'import json,sys; i=json.load(sys.stdin)["image"]; sys.exit([i["id"], i["version"], i["build_id"]] != sys.argv[1:])' $IMAGE \
+  && pass "image identity: os-release and phonectl status agree ($IMAGE)" || fail "image identity: IMAGE_ID / IMAGE_VERSION / BUILD_ID: '$IMAGE' (make image?)"
 "${SSH[@]}" '. /etc/os-release; for s in $VERSION_CODENAME $VERSION_CODENAME-updates $VERSION_CODENAME-security; do grep -q "^deb .* $s main" /etc/apt/sources.list || exit 1; done' \
   && pass "apt sources: release + -updates + -security" || fail "apt sources: release + -updates + -security (rootfs.yaml)"
 "${SSH[@]}" 'apt-config dump Acquire::Retries' | grep -qx 'Acquire::Retries "3";' \

@@ -28,6 +28,9 @@ for _ in $(seq 1 120); do "${SSH[@]}" true 2>/dev/null && break; kill -0 $VM 2>/
 "${SSH[@]}" 'uname -m' | grep -qx aarch64 && pass "uname -m = aarch64" || fail "uname -m = aarch64"
 "${SSH[@]}" '. /etc/os-release; [ "$NAME" = "Linux Pocket Lab" ] && [ "$ID" = debian ] && [ "$VARIANT_ID" = lpl ] && case "$PRETTY_NAME" in "Linux Pocket Lab (Debian "*) ;; *) exit 1 ;; esac && [ "$(hostname)" = lpl ] && dpkg-divert --list /usr/lib/os-release | grep -q os-release.debian' \
   && pass "os-release: Linux Pocket Lab (ID debian, diverted), hostname lpl" || fail "os-release / hostname (image/os-release.sh, ADR 0025)"
+IMAGE=$("${SSH[@]}" '. /etc/os-release; echo "$IMAGE_ID $IMAGE_VERSION $BUILD_ID"')
+[[ $IMAGE =~ ^lpl-arm64\ ([0-9a-f]{40}(-dirty)?|unknown)\ ([0-9]+|local)$ ]] \
+  && pass "image identity in os-release ($IMAGE)" || fail "image identity: '$IMAGE' (image/os-release.sh)"
 "${SSH[@]}" '. /etc/os-release; for s in $VERSION_CODENAME $VERSION_CODENAME-updates $VERSION_CODENAME-security; do grep -q "^deb .* $s main" /etc/apt/sources.list || exit 1; done' \
   && pass "apt sources: release + -updates + -security" || fail "apt sources: release + -updates + -security (rootfs.yaml)"
 

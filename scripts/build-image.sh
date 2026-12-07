@@ -17,6 +17,9 @@
 #   DEBOS_ARGS    extra debos flags, e.g. DEBOS_ARGS="-v --show-boot"
 #   LPL_TIMEZONE  the image's time zone (default: this machine's, ADR 0019; release
 #                 variants: Etc/UTC, nothing of the build machine)
+# Into the image's os-release (image/os-release.sh): IMAGE_ID (the variant), IMAGE_VERSION
+# (this checkout's commit, -dirty with uncommitted or untracked files, unknown without
+# git) and BUILD_ID (CI: GITHUB_RUN_ID, else local).
 # Fails if debos exits 0 without producing the artifacts (old debos can do that).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -30,14 +33,14 @@ case "$TARGET" in
     [ "$TARGET" = arm64 ] && OUT=out/arm64 RECIPE=image/arm64-qemu.yaml
     [ "$TARGET" = amd64-release ] && OUT=out/release RELEASE=yes
     ARTIFACTS=(lpl-${TARGET%-release}.img vmlinuz initrd.img)
-    VARS=(-t release:"$RELEASE") ;;
+    VARS=(-t release:"$RELEASE" -t imageid:"lpl-$TARGET") ;;
   oneplus6|oneplus6-firstboot|oneplus6-release)
     OUT=out/oneplus6 RECIPE=image/devices/oneplus-enchilada/oneplus-enchilada.yaml
     NAME=lpl-enchilada FIRSTBOOT=no
     [ "$TARGET" = oneplus6-firstboot ] && NAME=lpl-enchilada-firstboot FIRSTBOOT=yes
     [ "$TARGET" = oneplus6-release ] && NAME=lpl-enchilada-release RELEASE=yes
     ARTIFACTS=("$NAME.boot.img" "$NAME.rootfs.img" "$NAME.packages.txt")
-    # ext4 for UFS (4096-byte sectors), like Mobian's build.sh for qcom
+    # NAME is also the IMAGE_ID. ext4 for UFS (4096-byte sectors), like Mobian's build.sh for qcom
     VARS=(-t image:"$NAME" -t firstboot:"$FIRSTBOOT" -t release:"$RELEASE"
           -e MKE2FS_DEVICE_SECTSIZE:4096) ;;
   *) echo "usage: $0 [amd64|arm64|oneplus6|oneplus6-firstboot|oneplus6-release|amd64-release]" >&2; exit 2 ;;
@@ -87,6 +90,15 @@ case "$RUNNER" in
   *) die "DEBOS_RUNNER must be auto, native or docker" ;;
 esac
 
+# Which commit this is. Untracked files count as changes: the overlay takes them too.
+VERSION=unknown
+if [ -e .git ] && COMMIT=$(git rev-parse HEAD) \
+   && CHANGES=$(git status --porcelain --untracked-files=normal); then
+  VERSION=$COMMIT${CHANGES:+-dirty}
+fi
+BUILD=${GITHUB_RUN_ID:-local}
+echo "build-image: IMAGE_VERSION=$VERSION BUILD_ID=$BUILD"
+
 mkdir -p "$OUT"
 for f in "${ARTIFACTS[@]}"; do rm -f "$OUT/$f"; done   # never mistake stale output for success
 
@@ -100,7 +112,8 @@ fi
 
 # Build VM: kernel + sway don't fit comfortably in debos' default 2 CPUs / 2 GB RAM scratch.
 ARGS=(--artifactdir="$OUT" --cpus=4 --memory=4096MB --scratchsize=8G
-      -t sshkey:"$KEY" -t timezone:"$TZNAME" "${VARS[@]}" "${EXTRA[@]}" "$RECIPE")
+      -t sshkey:"$KEY" -t timezone:"$TZNAME" -t imageversion:"$VERSION" -t buildid:"$BUILD"
+      "${VARS[@]}" "${EXTRA[@]}" "$RECIPE")
 if [ "$RUNNER" = native ]; then
   debos "${ARGS[@]}" || die "debos failed (rerun with DEBOS_ARGS='-v --show-boot')"
 else

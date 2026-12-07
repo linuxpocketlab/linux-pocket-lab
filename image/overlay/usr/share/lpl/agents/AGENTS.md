@@ -57,6 +57,7 @@ source is `/usr/local/bin/phonectl`. Read state as JSON instead of guessing:
 | Question | Command |
 |---|---|
 | system, battery, network, displays, windows | `phonectl status --json` |
+| which image is this? (see "Proposals") | `phonectl status --json` → `image` |
 | screen on? locked? on battery? suspend inhibited? (see "Long jobs") | `phonectl power status --json` |
 | battery: current now, average drain (from the charge counter: use this one, `current_ma` is a short-window reading), time left | `phonectl battery --json` |
 | apps | `phonectl app list --json` |
@@ -433,8 +434,14 @@ never open an issue or pull request yourself. Instead:
 
 1. Write `~/.config/lpl/proposals/YYYY-MM-DD-short-title.md` and commit it: the problem,
    the change (a diff or the files), how you tried it on this phone (device, `uname -r`,
-   which release the user flashed, if they know), what it affects. Code changes to the project
+   the image, below), what it affects. Code changes to the project
    itself: on a branch in a clone (`dev-setup.md`).
+   **The image:** `id`, `version` and `build_id` from `image` in `phonectl status --json`
+   (the same as `IMAGE_ID`, `IMAGE_VERSION`, `BUILD_ID` in `/etc/os-release`): the
+   variant, the commit it was built from (`-dirty`: with uncommitted changes) and the CI
+   run (`local`: someone's own build). They describe the flashed image: files synced
+   onto the phone since (`make sync`) don't change them, so say if there are any you know
+   of. All `null` (an older image): which release the user flashed, if they know.
 2. Leave out anything personal: SMS, Wi-Fi names, addresses, serial numbers, file paths
    with names in them. A proposal may end up public.
 3. Tell the user. The owner, or the builder agent on the laptop, fetches it over SSH,

@@ -226,7 +226,8 @@ Phases follow docs/CONTEXT.md → Roadmap.
 - [x] Debian `trixie-security` + `trixie-updates` sources in the images (VM and device), checked by the tests (session 13)
 - [ ] On the phone: rotation and DPI (first-boot checklist #26; the rest is checked)
 - [ ] Kernel config: USB OTG/role switch + `gud` module (dock-mode groundwork)
-- [ ] **Next, small: "which image is this?"** (owner, 2026-12-07): the phone can't say which commit or image it runs, so a bug report or an on-phone agent's proposal can't name it. The build writes it into `/etc/os-release` (→ `/usr/lib/os-release`, `image/os-release.sh`): `IMAGE_ID` (the variant: `lpl-amd64`, `lpl-enchilada`, `lpl-enchilada-release`, ...), `IMAGE_VERSION` (the commit; own builds with uncommitted changes marked, e.g. `-dirty`), `BUILD_ID` (the CI run id for release images; own builds: e.g. `local`). `phonectl status --json` shows the three; the release notes (`scripts/release-assets.sh`) name the same values. Checks: `make test`, `test-release`, `check-oneplus6`. Then the phone manual's "Proposals" asks for them instead of "which release the user flashed, if they know"
+- [x] **"Which image is this?"** (owner, 2026-12-07): `IMAGE_ID`, `IMAGE_VERSION`, `BUILD_ID` in os-release (`build-image.sh` → `image/os-release.sh`), `image` in `phonectl status --json`, in the release notes, asked for by the phone manual's "Proposals". On the phone with the next flash
+- [ ] CI flake: `make test` "netconsole: set up dummy_hcd + gadget" failed all 3 tries once (run 47847285311, 2026-12-07; passed locally). Perhaps the gadget re-creation failure `tests/netconsole.sh` describes, but its output is discarded: print the last try's output and the `dmesg` tail on failure
 
 ## Next features (in this order)
 1. [x] On-device agent context + user layer ([ADR 0020](docs/adr/0020-agent-context-user-layer.md),

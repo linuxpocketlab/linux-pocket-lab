@@ -50,6 +50,9 @@ dfs "cat /etc/lpl/device.conf" | grep -qx 'lock_on_start=yes' \
   && pass "image: lock_on_start=yes" || fail "image: lock_on_start"
 dfs "stat /etc/systemd/system/systemd-firstboot.service" | grep -q 'Fast link dest: "/dev/null"' \
   && pass "image: systemd-firstboot masked" || fail "image: systemd-firstboot not masked"
+IMAGE=$(dfs "cat /usr/lib/os-release" | sed -nE 's/^(IMAGE_ID|IMAGE_VERSION|BUILD_ID)=//p' | tr '\n' ' ')
+[[ $IMAGE =~ ^lpl-amd64-release\ ([0-9a-f]{40}(-dirty)?|unknown)\ ([0-9]+|local)\ $ ]] \
+  && pass "image: identity in os-release (${IMAGE% })" || fail "image: IMAGE_ID / IMAGE_VERSION / BUILD_ID: '$IMAGE'"
 ! has /usr/bin/wayvnc && pass "image: no wayvnc" || fail "image: wayvnc installed"
 has /etc/systemd/system/sysinit.target.wants/nftables.service \
   && dfs "cat /etc/nftables.conf" | cmp -s - image/overlay/etc/nftables.conf \

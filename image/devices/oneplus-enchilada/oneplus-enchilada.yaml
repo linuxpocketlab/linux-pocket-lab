@@ -1,5 +1,7 @@
 {{- $sshkey := or .sshkey "" -}}
 {{- $timezone := or .timezone "Etc/UTC" -}}
+{{- $imageversion := or .imageversion "unknown" -}}
+{{- $buildid := or .buildid "local" -}}
 {{- $firstboot := or .firstboot "no" -}}
 {{- $image := or .image "lpl-enchilada" -}}
 {{- $suite := or .suite "trixie" -}}
@@ -42,6 +44,9 @@ actions:
       suite: {{ $suite }}
       sshkey: '{{ $sshkey }}'
       timezone: '{{ $timezone }}'
+      imageid: '{{ $image }}'
+      imageversion: '{{ $imageversion }}'
+      buildid: '{{ $buildid }}'
 
   # rootfs.yaml ends with systemd-resolved: /etc/resolv.conf is a symlink into /run
   # and debos leaves it alone ("not a regular file"), so apt can't resolve names.

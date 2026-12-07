@@ -4,6 +4,9 @@
 {{- $sshkey := or .sshkey "" -}}
 {{- $vnc := or .vnc "yes" -}}
 {{- $timezone := or .timezone "Etc/UTC" -}}
+{{- $imageid := or .imageid "lpl" -}}
+{{- $imageversion := or .imageversion "unknown" -}}
+{{- $buildid := or .buildid "local" -}}
 # SPDX-License-Identifier: GPL-3.0-or-later
 # debos sub-recipe: the Linux Pocket Lab root filesystem, shared by all targets.
 # Included by a target recipe (amd64-vm.yaml, arm64-qemu.yaml, devices/*) with the
@@ -14,6 +17,7 @@
 # vnc: yes (default; dev images) installs wayvnc; no leaves it out (user images,
 # ADR 0015: optional there, `sudo apt install wayvnc`).
 # timezone: the image's time zone (build-image.sh: the building machine's, ADR 0019).
+# imageid, imageversion, buildid: which image this is, into os-release (os-release.sh).
 
 architecture: {{ $arch }}
 
@@ -156,9 +160,9 @@ actions:
       cd "$RECIPEDIR/overlay" && find . -mindepth 1 -exec chmod u=rwX,go=rX "$ROOTDIR/{}" \;
 
   - action: run
-    description: Name in os-release (ADR 0025)
+    description: Name (ADR 0025) and image identity in os-release
     chroot: true
-    script: os-release.sh
+    script: os-release.sh {{ $imageid }} {{ $imageversion }} {{ $buildid }}
 
   - action: run
     description: User, permissions, services

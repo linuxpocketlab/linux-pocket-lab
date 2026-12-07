@@ -1,6 +1,9 @@
 {{- $image := or .image "lpl-amd64.img" -}}
 {{- $sshkey := or .sshkey "" -}}
 {{- $timezone := or .timezone "Etc/UTC" -}}
+{{- $imageversion := or .imageversion "unknown" -}}
+{{- $buildid := or .buildid "local" -}}
+{{- $imageid := or .imageid "lpl-amd64" -}}
 {{- $release := or .release "no" -}}
 # SPDX-License-Identifier: GPL-3.0-or-later
 # debos recipe: Linux Pocket Lab development VM (amd64, KVM, direct kernel boot).
@@ -21,6 +24,9 @@ actions:
       vnc: "{{ if eq $release "yes" }}no{{ else }}yes{{ end }}"
       sshkey: '{{ $sshkey }}'
       timezone: '{{ $timezone }}'
+      imageid: '{{ $imageid }}'
+      imageversion: '{{ $imageversion }}'
+      buildid: '{{ $buildid }}'
 
   # after the last package step: what the image came with (phonectl user export, ADR 0020)
   - action: run
