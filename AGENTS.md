@@ -56,6 +56,8 @@ Nothing important lives only in a chat.
   account); after the merge, check the merge commit's author. Never write any other
   address of the owner into the repo, a commit, a PR or a log. The pre-push hook enforces
   it for pushes (`lpl.email`; CONTRIBUTING, "Maintainers").
+- PR descriptions, STATUS and commit messages describe changes, not incidents involving
+  the owner's personal data.
 - **Ask first** before anything destructive or outside the repo: deleting data, Docker
   volumes/images of other projects, host config changes, new dependencies or services.
 - **Decisions made outside the repo** (chat, call) must end up in an ADR or STATUS.md —
