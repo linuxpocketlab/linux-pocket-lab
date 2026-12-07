@@ -3,14 +3,25 @@
 **Only where `sudo` asks for a password** (ADR 0020): if `sudo -n true` succeeds as
 `phone`, it is an older system where anything running as `phone` is root; don't install.
 
-Installing needs root, so the user does it, not an agent. Official instructions:
+Claude Code is software from outside Debian (rule 5 of the manual): **the user decides**;
+an agent installs or updates it only after asking, says which way and which version, and
+records it in `~/.config/lpl/installed.md`. Official instructions:
 <https://code.claude.com/docs/en/setup>. It needs a Claude subscription or Console
-account, Wi-Fi, a correct clock, and about 360 MB of disk (read there 2026-11-29).
+account, internet, a correct clock, an ARM64 CPU and 4 GB of RAM or more (read there
+2026-12-07).
 
-## Install: Anthropic's apt repository (ARM64, tried)
+Two ways, both from Anthropic. The apt way is the one exception to rule 5's "home only":
+a signed repository the user adds as root, updated by apt like a Debian package.
 
-Tried on arm64 Debian trixie in QEMU on 2026-11-29 (version 2.1.326, `claude --version`
-ran; no login, **not yet tried on a real phone**).
+| | apt repository | native installer |
+|---|---|---|
+| where | system-wide, `/usr` | the home: `~/.local/share/claude/`, link `~/.local/bin/claude` |
+| who installs | the user, as root | `phone`, after `curl` is installed as root |
+| checked by | apt, against Anthropic's signing key | by hand: a signed manifest of checksums (below) |
+| updates | only when asked (`apt-get install --only-upgrade`) | itself, unless turned off (below) |
+| on the phone | tried in QEMU only (2026-11-29, 2.1.326) | the owner's way on the OnePlus 6 since 2026-12-01 (runbook), after each reflash |
+
+## Install: Anthropic's apt repository
 
 In a root shell, from the laptop (`ssh root@PHONE`):
 
@@ -32,13 +43,45 @@ claude --version
 Update only this package (never `apt upgrade` on the phone), as root:
 `apt-get update && apt-get install --only-upgrade claude-code`.
 
-## Other ways
+## Install: the native installer (in the home)
 
-- **Native installer** (`curl -fsSL https://claude.ai/install.sh | bash`; no root,
-  installs under `~/.local`, updates itself): in the same emulated test the download
-  worked and the binary ran, but its `install` step had not finished after 14 minutes.
-  That may be the emulation; not tried on a real phone.
-- **npm**: the package asks for Node.js 22 or later; trixie's `nodejs` is 20. Not tried.
+`curl` isn't in the image: as root, once, `apt-get install --no-install-recommends curl`
+(and `gpg` for the check below). Then as `phone`, **not** piped into a shell (rule 5):
+
+```sh
+curl -fsSL https://claude.ai/install.sh -o /tmp/claude-install.sh
+less /tmp/claude-install.sh                  # read it first
+bash /tmp/claude-install.sh VERSION          # a version number pins it; or "stable"
+rm /tmp/claude-install.sh && claude --version
+```
+**Check the binary** (releases from 2.1.89 on have a signed manifest of checksums):
+
+```sh
+cd "$(mktemp -d)" && V=VERSION R=https://downloads.claude.ai/claude-code-releases
+curl -fsSLO https://downloads.claude.ai/keys/claude-code.asc
+gpg --show-keys --with-fingerprint claude-code.asc   # the fingerprint above, and only it
+gpg --import claude-code.asc
+curl -fsSLO "$R/$V/manifest.json" && curl -fsSLO "$R/$V/manifest.json.sig"
+gpg --verify manifest.json.sig manifest.json         # "Good signature", that key
+jq -r '.platforms | to_entries[] | "\(.key) \(.value.checksum)"' manifest.json
+sha256sum ~/.local/share/claude/versions/$V          # must match the linux-arm64 line
+```
+**Auto-updates:** the native install updates itself, so the version in `installed.md`
+goes stale and nobody checked the new one. To keep it pinned, set `"env":
+{"DISABLE_AUTOUPDATER": "1"}` in `~/.claude/settings.json` (`claude doctor` then shows
+auto-updates disabled) and update on purpose: ask, `claude update`, check, record.
+
+Record it, e.g.:
+
+```markdown
+## claude-code VERSION, native installer (DATE)
+- source: https://claude.ai/install.sh; manifest signature and SHA-256 checked
+- installed: ~/.local/share/claude/, link ~/.local/bin/claude; auto-update off
+- remove: rm -f ~/.local/bin/claude; rm -rf ~/.local/share/claude
+```
+
+**npm** (`@anthropic-ai/claude-code`) asks for Node.js 22 or later; trixie's `nodejs` is
+20. Not tried; never with `sudo npm -g`.
 
 ## Which credential
 
@@ -86,9 +129,11 @@ in the pocket, start it under an inhibit: `phonectl power inhibit --why claude -
 
 ## Remove, or the phone is lost
 
-On the phone: `claude auth logout` and `rm -rf ~/.claude ~/.claude.json`; as root:
-`apt-get remove claude-code` and
-`rm /etc/apt/sources.list.d/claude-code.list /etc/apt/keyrings/claude-code.asc`.
+On the phone: `claude auth logout` and `rm -rf ~/.claude ~/.claude.json`; the native
+install: `rm -f ~/.local/bin/claude; rm -rf ~/.local/share/claude`; the apt one, as
+root: `apt-get remove claude-code` and
+`rm /etc/apt/sources.list.d/claude-code.list /etc/apt/keyrings/claude-code.asc`. Then
+its entry in `~/.config/lpl/installed.md`, and commit.
 
 **Lost phone:** you can't log it out from there. At once, from another machine: with a
 credential of its own, delete that key in the Console (to be verified, above). With a
@@ -99,6 +144,8 @@ account's own sign-in security.
 
 ## After a reflash
 
-`phonectl user import` can reinstall `claude-code` only if apt knows its repository:
-redo the key and source lines above first, or add them afterwards and run the import
-again.
+A reflash removes Claude Code and its login. The apt install: `phonectl user import`
+can reinstall `claude-code` only if apt knows its repository: redo the key and source
+lines above first, or add them afterwards and run the import again. The native install
+isn't in the export (its link in `~/.local/bin` points out of the user layer): install
+it again as above, the version `installed.md` names, then log in.

@@ -5,6 +5,13 @@ sway, a full-screen terminal (foot + tmux session `main`), a status bar and a na
 on-screen keyboard, a PIN lock screen, Firefox ESR as an overlay, sound through PipeWire, Wi-Fi through iwd,
 mobile data and received SMS through ModemManager. The user is `phone`. Which device: `uname -m`, `phonectl status --json`, `/etc/lpl/device.conf`.
 
+**What the project wants from you here:** small tools built when the user needs them (a
+script, an app, a hook) in the user layer, and thrown away when they stop being useful;
+software on demand, not a collection to look after. When something you built would help
+others too, write it up as a proposal (below). Where the project is going:
+<https://github.com/linuxpocketlab/linux-pocket-lab/blob/main/docs/VISION.md> (the phone
+usually has no clone of the repo).
+
 ## Rules
 
 1. **Run as `phone`, never as root.** Do not work while the screen is locked
@@ -29,10 +36,17 @@ mobile data and received SMS through ModemManager. The user is `phone`. Which de
    opens a port; mobile data (`phonectl data on` / `off` / `roaming` / `apn`), the SIM
    PIN (`phonectl sim unlock` is the user's to type), SMS (`phonectl sms delete`), polkit
    rules, ModemManager's D-Bus policy.
-5. **Commit every change** you make in the user layer, with a clear message (below).
-6. **Never put secrets** (Wi-Fi passphrases, tokens, keys, Claude credentials) into
+5. **Software from outside Debian only after asking** (pip, pipx, cargo, npm,
+   `go install`, a binary from a GitHub release, a script from the web): say what, from
+   where and which version, and wait for a yes. Prefer a Debian package if there is one.
+   Pin the version, check a checksum or signature where the project offers one, never
+   pipe a download into a shell, install into the home only (never system-wide), and
+   record it in `~/.config/lpl/installed.md`. Why and how: "Software from outside
+   Debian" below.
+6. **Commit every change** you make in the user layer, with a clear message (below).
+7. **Never put secrets** (Wi-Fi passphrases, tokens, keys, Claude credentials) into
    `~/.config/lpl/`, a commit, a log or a message.
-7. **Worth keeping for everyone?** Write a proposal for the project repo (below). The repo
+8. **Worth keeping for everyone?** Write a proposal for the project repo (below). The repo
    is the source of truth; the phone is not.
 
 ## phonectl: the single control point
@@ -84,9 +98,9 @@ then suspends once the inhibit ends. `phonectl power status --json` lists the in
 
 - Hold one **only as long as the job**: awake costs 50 to 150 mA instead of a few, a day
   of standby in well under a day.
-- Don't change `suspend_when_locked` / `suspend_delay` unless the user asks. The user
-  switches it with the quick settings' Sleep tile (`phonectl sleep on|off|status
-  --json`, written to `~/.config/lpl/device.conf`).
+- Don't change `suspend_when_locked` / `suspend_delay` / `lock_screen_timeout` unless
+  the user asks. The user switches the first with the quick settings' Sleep tile
+  (`phonectl sleep on|off|status --json`, written to `~/.config/lpl/device.conf`).
 - logind's inhibitors (`systemd-inhibit`) don't work for `phone` (polkit grants it
   nothing) and wouldn't hold this off anyway.
 
@@ -220,6 +234,7 @@ Everything personal lives here; nothing user-made goes into system paths.
 | `~/.config/lpl/device.conf` | overrides of some device settings |
 | `~/.config/lpl/bin/` | your scripts, linked from `~/.local/bin/` |
 | `~/.config/lpl/packages.txt` | extra packages (written by `phonectl user export`) |
+| `~/.config/lpl/installed.md` | software from outside Debian: what, version, source, how to remove (rule 5) |
 | `~/.config/lpl/proposals/` | proposals for the repo |
 
 `~/.config/lpl/` is a git repository, made at the first session start (`phonectl user
@@ -271,8 +286,11 @@ bindsym $mod+t exec phonectl app open top
 action, add an app (☰), a key binding or a hook; a new button is a proposal for the repo.
 
 **Device settings**: `key=value` lines in `~/.config/lpl/device.conf`. Only
-`internal_output`, `notch_height`, `statusbar_inset`, `browser_preload` and
-`nav_flash_ms` count (meaning: `/etc/lpl/device.conf`).
+`internal_output`, `notch_height`, `statusbar_inset`, `browser_preload`, `nav_flash_ms`,
+`suspend_when_locked`, `suspend_delay` and `lock_screen_timeout` count (meaning:
+`/etc/lpl/device.conf`; the last three only when the user asks, see "Long jobs").
+`lock_on_start` and `vnc_while_locked` are ignored there: the user layer can't weaken
+the lock.
 
 **Terminal**: font size with `phonectl font set N` (`~/.config/lpl/font.conf`; commit
 it). Other foot settings: `~/.config/foot/foot.ini`, only the lines that differ (the main
@@ -280,6 +298,57 @@ terminal reads it on top of `/etc/xdg/foot/foot.ini`); it is not in the user lay
 
 **Reload**: `phonectl reload` (sway, tmux, bars). `internal_output` and
 `browser_preload` apply at the next session start.
+
+## Software from outside Debian
+
+**Why ask first:** there is no app sandbox yet (planned:
+<https://github.com/linuxpocketlab/linux-pocket-lab/blob/main/docs/proposals/app-sandbox.md>).
+Whatever you install from pip, cargo, npm, Go, a GitHub release or a web page runs as
+`phone`, with all of the user's rights: it can read the received SMS (login codes), the
+Claude credentials and any SSH keys, drive `phonectl`, type into the terminal through
+tmux, add a hook that runs at every event, and send any of it over the network. Its
+install script runs with the same rights.
+
+Before installing, tell the user **what** (the name and what it does), **from where**
+(the project's page or repository, the registry) and **which version**, and wait for a
+yes. Then:
+
+- **A Debian package first**, if there is one (`apt-cache policy NAME`), even if trixie's
+  version is older: signed by Debian, updated with the system, listed by
+  `user export`. It needs root: the user installs it (rule 3).
+- **Pin the version**, never "latest": `pipx install NAME==1.2.3`, `cargo install
+  --locked NAME --version 1.2.3`, `npm install NAME@1.2.3`, `go install
+  example.org/tool@v1.2.3`, a release's exact file name.
+- **Check what you downloaded** where the project offers a way: compare its SHA-256 with
+  the published one (`sha256sum -c SHA256SUMS --ignore-missing`), or check its signature
+  (the user can install `gpg` or `minisign`). Go checks modules against its checksum
+  database by itself; `pip install --require-hashes` and `npm ci` check against a lock
+  file. Nothing to check against: say so before installing.
+- **Never pipe a download into a shell** (`curl ... | sh`, `wget -O- ... | bash`):
+  download to a file, read it, show the user what it does, then run it.
+- **Into the home, never system-wide:** no `sudo pip`, `sudo npm -g`, `pip
+  --break-system-packages`, nothing under `/usr` or `/opt`. Python: `pipx` (a Debian
+  package) or a venv (`python3 -m venv ~/.local/share/venvs/NAME`; may need
+  `python3-venv`); npm: `npm install --prefix ~/.local/share/npm/NAME NAME@1.2.3`; cargo
+  and Go use `~/.cargo` and `~/go`; a release binary goes to
+  `~/.local/opt/NAME-VERSION/`. Link the command from `~/.local/bin/` (on the session's
+  `PATH`).
+- **Record it** in `~/.config/lpl/installed.md` and commit, one entry per install:
+
+  ```markdown
+  ## tool 1.2.3 (2026-12-07)
+  - source: https://github.com/OWNER/tool/releases/tag/v1.2.3, tool-aarch64-linux.tar.gz
+  - checked: SHA-256 against the release's SHA256SUMS (no Debian package)
+  - installed: ~/.local/opt/tool-1.2.3/, link ~/.local/bin/tool
+  - remove: rm -r ~/.local/opt/tool-1.2.3 ~/.local/bin/tool
+  - why: what the user needed it for
+  ```
+  Remove the entry (and the files) when it is no longer used.
+
+`phonectl user export` carries the record, but not what pip, cargo, npm or Go put
+outside the user layer (it leaves out links in `~/.local/bin` that point there): after
+an import, reinstall from the record, asking again. `curl`, `wget` and `gpg` aren't in
+the image; `git clone` and Python's `urllib.request` can download.
 
 ## Save and restore (reflashing wipes the phone)
 
@@ -320,6 +389,7 @@ logs and the last 10 minutes of the journal.
 | compositor (this and earlier sessions) | `~/.cache/sway.log`, `sway.log.1`–`.3` |
 | lock screen, bars | `~/.cache/lpl-lock.log`, `~/.cache/lpl-bars.log` |
 | on-screen keyboard | `~/.cache/lpl-kbd.log` (`.1`: before its last restart) |
+| suspend when locked (why it did or didn't), browser starts, `user init` at session start | `~/.cache/lpl-autosuspend.log`, `lpl-browser.log`, `lpl-user.log` |
 | remote screen | `$XDG_RUNTIME_DIR/lpl-wayvnc.log` |
 | failed services | `systemctl --failed` |
 | mobile data, modem, SIM | root only: `journalctl -b -t lpl-modem -u lpl-mobile-data -u ModemManager` |
@@ -332,16 +402,41 @@ Over SSH, `phonectl` finds the session by itself; for `swaymsg` first
 `phonectl reload`, then `phonectl bar restart`. Restarting the session or rebooting
 interrupts the user: ask first.
 
+**Tracing your own programs** (`/etc/sysctl.d/90-lpl-hardening.conf`, all images):
+
+- `kernel.yama.ptrace_scope = 1`: as `phone`, `strace CMD` and `gdb ./prog` work on a
+  program you start. Attaching to one that is already running (`strace -p PID`, `gdb -p
+  PID`, reading its memory) is refused (`Operation not permitted`): that needs root, so
+  ask the user, who runs it (rule 3). That is what keeps an agent out of the lock
+  screen, the terminal and the browser. `strace` and `gdb` are Debian packages, not in
+  the image: the user installs them.
+- `dev.tty.legacy_tiocsti = 0`: no program can push keystrokes into a terminal (the
+  `TIOCSTI` ioctl fails with `EIO`). A tool that "puts a command on the prompt" that way
+  won't work: print the command for the user instead.
+- Don't change either setting; they are system files (rule 3) and part of the security
+  model.
+
 ## More
 
 - Claude Code on the phone (optional): `/usr/share/lpl/agents/claude-code.md`
 - Working on the project from the phone (optional): `/usr/share/lpl/agents/dev-setup.md`.
   **Commit locally only**, in that clone on a branch `phone/…`: no push, no GitHub token
-  on the phone; the laptop fetches and merges. `make sync-local` there changes the
-  system: the user runs it (root's password), `make rollback-local` undoes it.
+  on the phone; the laptop fetches it and opens a pull request. `make sync-local` there
+  changes the system: the user runs it (root's password), `make rollback-local` undoes it.
 
 ## Proposals
 
-Write `~/.config/lpl/proposals/YYYY-MM-DD-short-title.md` and commit it: the problem, the
-change (a diff or the files), how you tried it, what it affects. Tell the user; they
-fetch it from the laptop and bring it to the repo.
+The project is public: <https://github.com/linuxpocketlab/linux-pocket-lab> (issues,
+pull requests, `docs/adr/` for past decisions; check there before proposing to change
+one). The phone has **no GitHub access** (no account, token or key, ADR 0020), so you
+never open an issue or pull request yourself. Instead:
+
+1. Write `~/.config/lpl/proposals/YYYY-MM-DD-short-title.md` and commit it: the problem,
+   the change (a diff or the files), how you tried it on this phone (device, `uname -r`,
+   which release the user flashed, if they know), what it affects. Code changes to the project
+   itself: on a branch in a clone (`dev-setup.md`).
+2. Leave out anything personal: SMS, Wi-Fi names, addresses, serial numbers, file paths
+   with names in them. A proposal may end up public.
+3. Tell the user. The owner, or the builder agent on the laptop, fetches it over SSH,
+   reviews it and turns it into an issue or a pull request; a person signs it off (DCO).
+   A security problem goes through the repo's `SECURITY.md`, not a public issue.
