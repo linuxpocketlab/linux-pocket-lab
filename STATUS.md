@@ -58,6 +58,6 @@ that keeps private values out (CONTRIBUTING). Planning chat: `docs/notes/plannin
 2. A separate user account for agents on the phone, before agents run unattended
    (ADR 0020; no SMS access, no `su`).
 3. Track the CrashDump resets with netconsole on a development image (TASKS).
-4. Smaller items in TASKS: `schedutil`, wake on SMS, rotation, CJK fonts; after that the
+4. Smaller items in TASKS: "which image is this?" (commit and CI run in os-release and `phonectl status`), `schedutil`, wake on SMS, rotation, CJK fonts; after that the
    app sandbox together with the first messenger ([proposal](docs/proposals/app-sandbox.md)).
 5. Move the backlog from TASKS.md to GitHub Issues as people start using them.

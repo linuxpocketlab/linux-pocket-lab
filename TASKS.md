@@ -226,6 +226,7 @@ Phases follow docs/CONTEXT.md → Roadmap.
 - [x] Debian `trixie-security` + `trixie-updates` sources in the images (VM and device), checked by the tests (session 13)
 - [ ] On the phone: rotation and DPI (first-boot checklist #26; the rest is checked)
 - [ ] Kernel config: USB OTG/role switch + `gud` module (dock-mode groundwork)
+- [ ] **Next, small: "which image is this?"** (owner, 2026-12-07): the phone can't say which commit or image it runs, so a bug report or an on-phone agent's proposal can't name it. The build writes it into `/etc/os-release` (→ `/usr/lib/os-release`, `image/os-release.sh`): `IMAGE_ID` (the variant: `lpl-amd64`, `lpl-enchilada`, `lpl-enchilada-release`, ...), `IMAGE_VERSION` (the commit; own builds with uncommitted changes marked, e.g. `-dirty`), `BUILD_ID` (the CI run id for release images; own builds: e.g. `local`). `phonectl status --json` shows the three; the release notes (`scripts/release-assets.sh`) name the same values. Checks: `make test`, `test-release`, `check-oneplus6`. Then the phone manual's "Proposals" asks for them instead of "which release the user flashed, if they know"
 
 ## Next features (in this order)
 1. [x] On-device agent context + user layer ([ADR 0020](docs/adr/0020-agent-context-user-layer.md),
@@ -244,7 +245,7 @@ Phases follow docs/CONTEXT.md → Roadmap.
      — **still a must before unattended agents** (planning chat, 2026-12-06): the app
      sandbox below ([proposal](docs/proposals/app-sandbox.md)) is for third-party apps and
      doesn't replace it
-   - [ ] On the phone: the dev setup (local clone, `make sync-local`, fetch to the laptop)
+   - [ ] On the phone: the dev setup (local clone, `make sync-local`, fetch to the laptop). A read-only HTTPS clone of the public repo on the phone is fine (owner, 2026-12-07: no account, token or push; review on the laptop before running anything from a branch); `dev-setup.md` describes it
    - [x] Export before a flash, import after it (first real run, 2026-11-30)
   - [ ] `phonectl user import` doesn't apply the imported `font.conf` to the open terminal (it did after the restart)
    - [x] Flaky smoke check "locking fails at start: fail closed": test bug, fixed (`4bf9254`)
