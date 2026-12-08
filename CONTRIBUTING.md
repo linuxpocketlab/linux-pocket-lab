@@ -88,6 +88,7 @@ human's. Forgot it? `git commit --amend -s` (last commit) or
   scripts/pre-push-deny.py --range origin/main..HEAD     # check by hand: no output = clean
   ```
   `out/` is git-ignored (`make clean` deletes it: keep a copy of the list elsewhere).
+  `tests/pre-push-deny.sh` (part of `make test`) checks the hook against a throwaway repo.
   The hook checks each new commit's author and committer address (only `lpl.email`; not
   set: the push stops) and its added lines, new file names and message against the list;
   not `Signed-off-by:` lines, nor `Co-authored-by:` lines with `lpl.email` or Claude's

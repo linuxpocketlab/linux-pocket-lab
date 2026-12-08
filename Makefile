@@ -126,6 +126,7 @@ rollback-local:
 	bash scripts/sync-overlay.sh rollback local
 
 test:
+	bash tests/pre-push-deny.sh
 	bash tests/smoke.sh
 
 test-arm64:

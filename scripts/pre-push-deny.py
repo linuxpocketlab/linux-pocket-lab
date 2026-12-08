@@ -89,10 +89,11 @@ def commits_to_check(stdin_lines, remote):
         _local_ref, local_sha, _remote_ref, remote_sha = parts
         if local_sha == ZERO:                      # deleting a remote branch
             continue
+        # what no remote ref has: a branch rebased onto main carries main's merge commits
+        # (committer: GitHub's address), public already, not to be checked again
+        spec = [local_sha, "--not", f"--remotes={remote}"]
         if remote_sha != ZERO:
-            spec = [local_sha, "--not", remote_sha]
-        else:                                      # a new branch: what no remote ref has
-            spec = [local_sha, "--not", f"--remotes={remote}"]
+            spec.append(remote_sha)                # also if the tracking ref is stale
         for c in git("rev-list", *spec).split():
             if c not in commits:
                 commits.append(c)
