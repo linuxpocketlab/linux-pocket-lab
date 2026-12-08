@@ -76,17 +76,17 @@ that keeps private values out (CONTRIBUTING). Planning chat: `docs/notes/plannin
 
 ## Next
 
-In the agreed order (2026-12-07, [planning handoff](docs/notes/planning-handoff.md)):
+In the agreed order (2026-12-08, [planning handoff](docs/notes/planning-handoff.md)):
 
-1. Daily use of the public release (`cabebfa`) for a few days; the owner collects remarks.
-2. A separate user account for agents on the phone, with an ADR first, before agents run
-   unattended (ADR 0020; no SMS access, no `su`).
-3. User-layer backup to the user's own repo: the planning chat writes the spec, then a
-   builder session (TASKS, "After launch").
-4. The first messenger together with app sandbox v1
-   ([proposal](docs/proposals/app-sandbox.md)).
+1. Daily use of the public release; the owner collects remarks. Meanwhile a YouTube
+   Music terminal player may be built in the user layer (not part of the OS).
+2. App sandbox v1, the `tui-net` profile only, then the first messenger in it
+   ([proposal](docs/proposals/app-sandbox.md)); messages arrive at the next wake.
+3. A separate user account for agents, with an ADR draft first (ADR 0020).
+4. User-layer backup to the user's own repo: the spec first (TASKS, "After launch").
 
-Later (TASKS): the two microphone bugs with something in the headphone jack; the CrashDump
-resets, tracked with netconsole on a development image; push-to-talk; dock mode; the USB
-drop's cause and recovery; `schedutil`, wake on SMS, rotation, CJK fonts; the backlog to
-GitHub Issues as people start using them.
+Later (TASKS): the USB / suspend root cause (may be the laptop), the headset / jack mic
+bugs, the dark screen at power-on, the stuck keyboard pane, CrashDump (netconsole), the
+sound card missing after some boots, push-to-talk, gestures, dock mode, disk encryption,
+upstream reports (now also the WCD934x capture-link quirk). Check: the first docs-only
+pull request shows `ci` green in under a minute.

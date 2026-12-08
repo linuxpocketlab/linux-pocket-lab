@@ -65,20 +65,27 @@ Manual `arm64.yml` runs publish the OnePlus 6 release image as a pre-release
 Mobian packages are the `pin-…` releases. The runbook (`docs/flashing-oneplus6.md`)
 flashes only those.
 
-## Next (agreed order, 2026-12-07)
+## Next (agreed order, 2026-12-08)
 
-1. **Daily use of the public release** (`cabebfa`) for a few days; the owner collects
-   remarks.
-2. **A separate user for agents** (Opus; an ADR first): before agents run unattended
+1. **Daily use of the public release** for a few days; the owner collects remarks.
+   Meanwhile a YouTube Music terminal player may be built in the user layer (not part of
+   the OS).
+2. **App sandbox v1, the `tui-net` profile only, then the first messenger in it**
+   ([proposal](../proposals/app-sandbox.md)). Messages arrive at the next wake: nothing
+   wakes the phone for incoming data in deep sleep.
+3. **A separate user for agents** (an ADR draft first): before agents run unattended
    (TASKS, ADR 0020).
-3. **User-layer backup to the user's own repo**: the planning chat writes the spec first,
-   then a builder session builds it (TASKS, "After launch").
-4. **The first messenger together with app sandbox v1**
-   ([proposal](../proposals/app-sandbox.md)).
+4. **User-layer backup to the user's own repo**: the spec first (planning chat), then a
+   builder session (TASKS, "After launch").
 
-Later: push-to-talk, the headset / headphone-jack mic bugs, dock mode, upstream reports
-(two for Mobian ready, `docs/notes/mobian-kernel-*.md`; the dwc3 USB 2 LPM one still to
-draft).
+Later: the USB / suspend root cause (may be the laptop's side), the headset / jack mic
+bugs, the dark screen at power-on, the stuck keyboard pane, CrashDump (netconsole), the
+sound card missing after some boots, push-to-talk, gestures, dock mode, disk encryption,
+upstream reports (two for Mobian ready, `docs/notes/mobian-kernel-*.md`; the dwc3 USB 2
+LPM one and the WCD934x capture-link one still to draft).
+
+Check: the first docs-only pull request shows `ci` green in under a minute
+(`scripts/ci-scope.sh`; none yet as of 2026-12-08).
 
 ## Parked (decided not now)
 
