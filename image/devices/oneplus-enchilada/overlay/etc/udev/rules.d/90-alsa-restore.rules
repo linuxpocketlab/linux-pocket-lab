@@ -1,0 +1,15 @@
+# OnePlus 6 (lpl, ADR 0026 note 2026-12-08): no saved mixer state. This file replaces
+# Debian's rule of the same name (alsa-utils), which restores /var/lib/alsa/asound.state
+# when a sound card appears.
+#
+# Why: the WCD934x codec's capture links ("AIFn_CAP Mixer SLIM TXn") read back "on" in
+# every AIF once a channel is on in one, so a stored state has all nine on; restored after
+# a boot (all off), every mic channel lands on the first link (AIF1). The top and headset
+# mics' DSP ports then fail to start, and PipeWire drops the whole HiFi profile (speaker,
+# headphones), leaving only "Voice Call" (the earpiece).
+#
+# Instead, a card starts as on a freshly flashed phone: the driver's defaults and the UCM
+# boot sequence. `alsactl init` is exactly what `restore` does when there is no state file.
+# alsa-restore.service does the same (its drop-in) and no longer stores the state.
+
+ACTION=="add", SUBSYSTEM=="sound", KERNEL=="controlC*", KERNELS!="card*", TEST=="/usr/sbin/alsactl", RUN+="/usr/sbin/alsactl -E HOME=/run/alsa -E XDG_RUNTIME_DIR=/run/alsa/runtime init $attr{device/number}"

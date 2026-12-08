@@ -119,3 +119,38 @@ with the owner's OK):**
   A first hour before it (10:49 → 11:59) also slept through, but its start reading was
   unusable (the gauge still said "Full", 3190 of 2987 mAh); its percent (99 → 98) agreed.
   No PipeWire log lines, no failed units, the card there after both.
+
+**HiFi lost after a restart: no saved mixer state on the OnePlus 6 (2026-12-08, builder;
+the owner's report and the on-phone agent's, 2026-12-07):**
+- **Seen:** after a restart PipeWire offered only the card's `Voice Call` profile (the
+  earpiece): no speaker, no headphones, also after more restarts and with a fresh
+  WirePlumber state. UCM itself still listed HiFi, and `aplay` on its PCMs worked.
+- **Cause:** Debian's `alsa-restore` stores the mixer state at shutdown
+  (`/var/lib/alsa/asound.state`) and restores it when the card appears. The WCD934x
+  driver's capture links (`AIFn_CAP Mixer SLIM TXn`) read back per channel, not per link
+  (`slim_tx_mixer_get` returns `tx_port_value[port]`): once HiFi has put TX7 on AIF1, TX6
+  on AIF2 and TX0 on AIF3, all nine switches read "on" and are stored so. After a boot
+  (all off) the restore's first write per channel wins, so all three land on AIF1; HiFi's
+  own `cset`s are then no-ops (the value is already 1). The top and headset mics' DSP
+  ports (`SLIMBUS_1_TX` 0x4003, `SLIMBUS_2_TX` 0x4005) fail to start (`AFE enable ...
+  failed -22`), ACP's probe can't open the Headset mapping and drops the whole profile
+  (`Profile HiFi not supported`). It had come with the first restart after the flash
+  (the state saved then), hours before anything was run by hand; the agent's `alsaucm
+  set _verb HiFi` didn't cause it.
+- **Proven on the phone** (owner's OK): the nine links switched off and PipeWire
+  restarted: HiFi back, speaker the default; the saved state restored onto cleared links:
+  only Voice Call again, the same DSP errors; cleared again: HiFi.
+- **Decision:** the OnePlus 6 keeps **no saved mixer state**. Its device overlay replaces
+  Debian's `90-alsa-restore.rules` and adds an `alsa-restore.service` drop-in: both run
+  `alsactl init` (the driver's defaults and the UCM boot sequence, exactly what `restore`
+  does without a state file, as on a freshly flashed phone) and nothing is stored at
+  shutdown. A state file left from before is never read. Nothing is lost: levels are
+  PipeWire's (WirePlumber's state), routing is UCM's.
+- **Visible:** `phonectl volume --json` has `voice_call_only` (true when the output is a
+  `Voice Call` route because the card offers no other profile; the text form says so on
+  stderr); the phone manual says to tell the user and to leave mixers and `alsaucm` alone.
+- **Older images** (before this change): as root, `systemctl mask alsa-restore.service`
+  and `rm /var/lib/alsa/asound.state`, then a restart (udev's restore then finds no file
+  and runs init).
+- The driver quirk itself (shared get, first-come put) is upstream's; reported later
+  (TASKS).
