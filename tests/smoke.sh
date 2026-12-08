@@ -666,6 +666,19 @@ C9=$(cols)
   && phonectl volume mute >/dev/null && [ "$(phonectl volume +10)" = 55 ] && ! phonectl volume set abc 2>/dev/null' \
   && "${SSH[@]}" 'phonectl volume --json' | json 'd["available"] and d["percent"] == 55 and not d["muted"] and d["mutable"] and d["sink"].startswith("alsa_output.") and d["output"]' \
   && pass "volume get / set / +N / -N / mute / unmute through PipeWire; a new level unmutes" || fail "volume verb (wpctl)"
+# A card that offers only its "Voice Call" profile (OnePlus 6, ADR 0026 note 2026-12-08):
+# reported, against stand-ins for wpctl / pw-dump; not with another profile, nor here.
+PWFAKE=/tmp/lpl-fake-pw
+VOICE='{"name": "off", "available": "yes"}, {"name": "Voice Call", "available": "yes"}, {"name": "pro-audio", "available": "unknown"}'
+pwfake() { "${SSH[@]}" "export PATH=$PWFAKE:\$PATH PROFILES='$1'; $2"; }
+"${SSH[@]}" "rm -rf $PWFAKE; mkdir -p $PWFAKE && cat > $PWFAKE/fake-pw.sh && chmod +x $PWFAKE/fake-pw.sh
+  ln -s fake-pw.sh $PWFAKE/wpctl && ln -s fake-pw.sh $PWFAKE/pw-dump" < tests/fake-pw.sh \
+  && pwfake "$VOICE" 'phonectl volume --json' | json 'd["available"] and d["voice_call_only"] is True and d["output"] == "Built-in Audio Earpiece"' \
+  && pwfake "$VOICE" '[ "$(phonectl volume 2>/dev/null)" = 40 ] && phonectl volume 2>&1 >/dev/null | grep -q "only the earpiece"' \
+  && pwfake "$VOICE, {\"name\": \"HiFi\", \"available\": \"yes\"}" 'phonectl volume --json' | json 'd["voice_call_only"] is False' \
+  && "${SSH[@]}" 'phonectl volume --json' | json 'd["voice_call_only"] is False' \
+  && pass "volume: only a Voice Call profile (earpiece) is reported (voice_call_only)" || fail "volume: voice_call_only (fake wpctl / pw-dump)"
+"${SSH[@]}" "rm -rf $PWFAKE"
 # The card gone (6.18's missing sound card), then back late: PipeWire takes it when it
 # comes, the volume as it was. Unbound by its driver: PipeWire holds the module.
 CARD=$("${ROOT[@]}" 'basename "$(readlink -f /sys/class/sound/card0/device)"')

@@ -148,6 +148,10 @@ On the OnePlus 6 (details and progress: [TASKS.md](TASKS.md), "Known issues at l
   hold Power about 20 s to start again. Below Linux; cause unknown.
 - **No sound card after some boots** (3 of 29): a service reconnects the audio DSP and the
   card comes back by itself.
+- **Only the earpiece after a restart** (release images so far): the speaker and the
+  headphones are gone once the phone has restarted after playing sound. Fixed for the next
+  image; until then, as root: `systemctl mask alsa-restore.service`, `rm
+  /var/lib/alsa/asound.state`, then restart.
 - **USB link to the laptop:** it dropped once and left the phone unable to suspend (the
   screen goes dark, the phone stays awake); a restart fixes it, another laptop port helped.
   Newer builds say "Phone can't sleep" when this happens.

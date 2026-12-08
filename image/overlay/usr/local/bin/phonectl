@@ -2275,7 +2275,24 @@ def volume_status():
     return {"available": True, "percent": min(round(float(value[1]) * 100), 100),
             "muted": "[MUTED]" in level, "mutable": True,
             "output": props.get("node.description") or props.get("node.name"),
-            "sink": props.get("node.name")}
+            "sink": props.get("node.name"), "voice_call_only": voice_call_only(props)}
+
+
+def voice_call_only(sink):
+    """True when the output is a UCM "Voice Call" route (an earpiece) because the card
+    offers no other profile to play through: no speaker, no headphones. Seen on the
+    OnePlus 6 when PipeWire dropped HiFi at its probe (ADR 0026 note, 2026-12-08). A card's
+    profiles are read only then (pw-dump)."""
+    if not sink.get("device.profile.name", "").startswith("Voice Call:"):
+        return False
+    try:
+        r = subprocess.run(["pw-dump", sink.get("device.id", "")], env=session_env(),
+                           capture_output=True, text=True, timeout=5)
+        profiles = json.loads(r.stdout)[0]["info"]["params"]["EnumProfile"]
+    except (OSError, subprocess.TimeoutExpired, ValueError, LookupError, TypeError):
+        return False                     # can't tell: say nothing rather than guess
+    return not any(p.get("name") not in ("off", "pro-audio", "Voice Call")
+                   and p.get("available") != "no" for p in profiles)
 
 
 def cmd_volume(args):
@@ -2296,6 +2313,9 @@ def cmd_volume(args):
                 set_volume_mute(False)                   # a new level ends a mute
             st = volume_status()
     print_level(st, "--json" in args)
+    if st.get("voice_call_only") and "--json" not in args:
+        print("phonectl: only the earpiece: the sound card offers just its Voice Call "
+              "profile, no speaker or headphones", file=sys.stderr)
 
 
 def set_volume(percent):

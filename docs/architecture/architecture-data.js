@@ -548,7 +548,8 @@ window.LPL = {
         "Proposed (ADR 0026). On the OnePlus 6 installed by hand until the next flash: browser sound, the jack switch, mics, sound after a resume checked by the owner. Open: the bottom mic is silent while the jack is in, the headset's mic records nothing, garbled sound once after a resume.",
         "One WirePlumber rule: headphone outputs outrank the speaker. No realtime priority (no RTKit).",
         "lpl-adsp-link.service: on 6.18 the audio DSP's QRTR link is sometimes dead after a boot (no sound card); the service reconnects it and WirePlumber takes the card when it appears. Cause unknown.",
-        "About 21 MB RAM (PSS) for the three processes; no wakeups while idle."
+        "About 21 MB RAM (PSS) for the three processes; no wakeups while idle.",
+        "OnePlus 6: no saved mixer state (alsactl init at boot, nothing stored): a restored WCD934x state lost the HiFi profile, leaving only Voice Call. `phonectl volume --json` reports that case (voice_call_only)."
       ],
       "files": [
         "image/overlay/etc/wireplumber/wireplumber.conf.d/50-lpl.conf",
@@ -556,6 +557,8 @@ window.LPL = {
         "image/overlay/usr/share/lpl/sound-test.html",
         "image/devices/oneplus-enchilada/overlay/usr/share/lpl/adsp-link.sh",
         "image/devices/oneplus-enchilada/overlay/etc/systemd/system/lpl-adsp-link.service",
+        "image/devices/oneplus-enchilada/overlay/etc/udev/rules.d/90-alsa-restore.rules",
+        "image/devices/oneplus-enchilada/overlay/etc/systemd/system/alsa-restore.service.d/lpl-no-saved-state.conf",
         "docs/notes/mobian-kernel-6.18.61-no-sound-card.md"
       ],
       "adrs": ["0013", "0026"]

@@ -630,6 +630,14 @@ def check_rootfs(path, boot, firstboot, release=False):
     check(not left, "no NetworkManager, no Mobian USB networking (trim, ADR 0013)", " ".join(left))
     check(exists(path, "/usr/share/alsa/ucm2/OnePlus/enchilada/HiFi.conf"),
           "UCM profile ucm2/OnePlus/enchilada/HiFi.conf")
+    # no saved mixer state (ADR 0026 note, 2026-12-08): a restored one loses HiFi; the card
+    # starts from the driver's defaults + the UCM boot sequence (alsactl init) instead
+    rule = [line for line in debugfs(path, "cat /etc/udev/rules.d/90-alsa-restore.rules")
+            .decode().splitlines() if line.strip() and not line.startswith("#")]
+    dropin = debugfs(path, "cat /etc/systemd/system/alsa-restore.service.d/lpl-no-saved-state.conf").decode()
+    check(len(rule) == 1 and "alsactl" in rule[0] and " init " in rule[0] and "restore" not in rule[0]
+          and "\nExecStart=\n" in dropin and " init\n" in dropin and "\nExecStop=\n" in dropin,
+          "no saved mixer state: alsactl init instead of restore (udev rule, alsa-restore drop-in), no store")
     # sound (ADR 0026): PipeWire enabled for the user, our WirePlumber choices
     check(exists(path, "/etc/systemd/user/sockets.target.wants/pipewire.socket")
           and exists(path, "/etc/systemd/user/pipewire.service.wants/wireplumber.service")

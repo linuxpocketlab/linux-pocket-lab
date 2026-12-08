@@ -203,6 +203,7 @@ is the speaker, or the headphones while they are plugged in (it switches by itse
 | pick an output or a mic for one stream | `--target NODE` with either; `wpctl inspect ID \| grep node.name` gives a node's name |
 | volume and mute of the current output | `phonectl volume [--json]`, `set N`, `+N`, `-N`, `mute`, `unmute` |
 | is there a sound card? | `cat /proc/asound/cards`; `phonectl volume --json` → `"available": false` with the reason |
+| only the earpiece, no speaker / headphones? (below) | `phonectl volume --json` → `"voice_call_only": true` |
 
 OnePlus 6 nodes: outputs `alsa_output.platform-sound.HiFi__Speaker__sink` and
 `...HiFi__Headphones__sink`; mics `alsa_input.platform-sound.HiFi__Mic1__source`
@@ -232,6 +233,14 @@ headset's mic recorded nothing so far** (open bugs): then record from the top mi
   commands, module reloads or the DSP yourself. If the card is there but PipeWire isn't
   (`phonectl volume` says "no sound server"): `systemctl --user restart pipewire
   wireplumber pipewire-pulse` once, and say so.
+- **Only the earpiece** (`phonectl volume --json` → `"voice_call_only": true`; `wpctl
+  status` lists only "Built-in Audio Earpiece"; no `HiFi__...` nodes): PipeWire found
+  only the card's "Voice Call" profile, so no speaker and no headphones. **Tell the user;
+  change nothing.** Don't run `alsaucm`, `alsactl` or `amixer`, and don't switch the
+  card's profile: a mixer state left behind is how this started on the OnePlus 6
+  (2026-12-07; fixed since, the card now starts without a saved state). A restart
+  usually brings HiFi back; if not, it's the owner's / builder's to fix: note the time,
+  `wpctl status` and `journalctl -k -b | grep -i afe` for them.
 - **Garbled or noisy sound** (seen once after a resume, OnePlus 6, an open browser
   stream): note the time, `wpctl status` and `journalctl -k --since "-10min"` for the
   owner before anything is closed, then close the stream (the tab); a new one was clean.
