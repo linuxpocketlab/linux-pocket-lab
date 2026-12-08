@@ -88,5 +88,4 @@ In the agreed order (2026-12-08, [planning handoff](docs/notes/planning-handoff.
 Later (TASKS): the USB / suspend root cause (may be the laptop), the headset / jack mic
 bugs, the dark screen at power-on, the stuck keyboard pane, CrashDump (netconsole), the
 sound card missing after some boots, push-to-talk, gestures, dock mode, disk encryption,
-upstream reports (now also the WCD934x capture-link quirk). Check: the first docs-only
-pull request shows `ci` green in under a minute.
+upstream reports (now also the WCD934x capture-link quirk).

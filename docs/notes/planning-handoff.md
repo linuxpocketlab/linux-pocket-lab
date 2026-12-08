@@ -84,8 +84,8 @@ sound card missing after some boots, push-to-talk, gestures, dock mode, disk enc
 upstream reports (two for Mobian ready, `docs/notes/mobian-kernel-*.md`; the dwc3 USB 2
 LPM one and the WCD934x capture-link one still to draft).
 
-Check: the first docs-only pull request shows `ci` green in under a minute
-(`scripts/ci-scope.sh`; none yet as of 2026-12-08).
+Checked: the first docs-only pull request (#5, 2026-12-08) had `ci` green in 7 s
+(`scripts/ci-scope.sh`).
 
 ## Parked (decided not now)
 
