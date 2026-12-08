@@ -16,7 +16,8 @@ the private development archive; "session N" and commit hashes in older docs poi
 - **Images:** manual `arm64.yml` runs build and check the release image (no key, no
   password; PIN, admin password and time zone at the first start, ADR 0022) and publish
   it as a pre-release `oneplus6-release-<commit>-run<id>` with `SHA256SUMS`; current:
-  `oneplus6-release-905125d-run47894720338`. The first public one (`cabebfa`, the phone's,
+  `oneplus6-release-83d5898-run48046357312` (2026-12-08: the first with the HiFi fix;
+  `check-oneplus6` passed, `SHA256SUMS` matches the assets). The first public one (`cabebfa`, the phone's,
   the saved known-good set) is no longer published; its files are kept.
 - **Which image:** images built from now on say it: `IMAGE_ID`, `IMAGE_VERSION` (commit,
   `-dirty`) and `BUILD_ID` (CI run, else `local`) in os-release, `image` in
@@ -55,8 +56,8 @@ at launch"), with what is known about each further up in TASKS.
 New (2026-12-08): **the release images lose the speaker and headphones** (only the
 earpiece, PipeWire's "Voice Call" profile) after the first restart that follows sound use:
 the mixer state stored at shutdown and restored at boot puts all WCD934x capture channels
-on one link. Fixed in the OnePlus 6 device overlay for the next image (on the maintainer's
-phone since 2026-12-08); the README has the two-command workaround for current images.
+on one link. Fixed in the OnePlus 6 device overlay from `oneplus6-release-83d5898-run48046357312` on (on the
+maintainer's phone since 2026-12-08); the README has the workaround for older images.
 
 New (2026-12-07): after a USB drop the phone's USB controller refused every suspend until
 a restart (TASKS, "USB stuck after a drop"). A suspend that keeps failing is now reported
@@ -66,9 +67,8 @@ and recovery are open.
 
 ## Workflow
 
-Commit author addresses are enforced: merges + pre-push hook. `main`'s `ci` run after #3
-failed once in the netconsole check (USB gadget probe, -2); it passed in #3's own run and
-locally: flaky, watch it.
+Commit author addresses are enforced: merges + pre-push hook. The netconsole smoke check has failed
+twice in CI (flaky; TASKS: the next small task, VM only).
 
 One branch and pull request per task; the PR description is the session report; merged
 (squash) only on the owner's "merge" (AGENTS.md). Maintainers install the pre-push hook
@@ -88,5 +88,4 @@ In the agreed order (2026-12-08, [planning handoff](docs/notes/planning-handoff.
 Later (TASKS): the USB / suspend root cause (may be the laptop), the headset / jack mic
 bugs, the dark screen at power-on, the stuck keyboard pane, CrashDump (netconsole), the
 sound card missing after some boots, push-to-talk, gestures, dock mode, disk encryption,
-upstream reports (now also the WCD934x capture-link quirk). Check: the first docs-only
-pull request shows `ci` green in under a minute.
+upstream reports (now also the WCD934x capture-link quirk).
