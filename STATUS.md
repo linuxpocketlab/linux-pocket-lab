@@ -67,8 +67,9 @@ and recovery are open.
 
 ## Workflow
 
-Commit author addresses are enforced: merges + pre-push hook. The netconsole smoke check has failed
-twice in CI (flaky; TASKS: the next small task, VM only).
+Commit author addresses are enforced: merges + pre-push hook. The netconsole smoke check's CI
+flake is fixed: the tests reloaded the fake USB controller, which the kernel doesn't
+survive (a stale sysfs directory); now it is loaded once (TASKS).
 
 One branch and pull request per task; the PR description is the session report; merged
 (squash) only on the owner's "merge" (AGENTS.md). Maintainers install the pre-push hook

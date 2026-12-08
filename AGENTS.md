@@ -99,6 +99,7 @@ scripts/           build-image.sh (debos native or container, ADR 0008), host-se
                    no-reply address as author/committer; CONTRIBUTING),
                    ci-scope.sh (ci.yml: is a pull request docs-only?)
 tests/smoke.sh     boots the VM headless and runs smoke checks
+tests/pre-push-deny.sh  the maintainers' pre-push hook against a throwaway repo (make test, host side)
 tests/smoke-arm64.sh  arm64 boot check (make test-arm64; slow, not part of make test)
 tests/check-oneplus6.py  checks the OnePlus 6 artifacts without a phone (make check-oneplus6)
 tests/release-vm.sh  first start of the release VM, without SSH (make test-release)
