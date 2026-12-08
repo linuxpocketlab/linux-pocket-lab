@@ -24,7 +24,7 @@ cleanup() {
   sh "$N" off >/dev/null 2>&1
   sh "$G" stop >/dev/null 2>&1
   ip netns del $NS 2>/dev/null
-  modprobe -r netconsole g_ether dummy_hcd 2>/dev/null
+  modprobe -r netconsole g_ether 2>/dev/null   # not dummy_hcd (tests/usb-gadget.sh)
   rm -rf "$OUT" "$CONF" "$SETUP"
 }
 trap cleanup EXIT
@@ -36,26 +36,19 @@ arrived() {
 }
 
 printf 'internal_output=Virtual-1\nnetconsole=off\n' > $CONF
-# g_ether first, as on the phone (built in there) and in tests/usb-gadget.sh. Making the
-# gadget again after dummy_hcd was reloaded (tests/usb-gadget.sh ran before) fails now
-# and then in the VM ("kobject_add_internal failed for usb0 ... parent: net"; seen in
-# plain start / stop cycles too, without netconsole or a namespace): then once more.
+# g_ether first, as on the phone (built in there) and in tests/usb-gadget.sh. dummy_hcd
+# stays loaded from tests/usb-gadget.sh: reloading it could break the gadget, mostly for
+# the rest of the boot (the kernel's stale "net" directory, see tests/usb-gadget.sh).
 setup_output() { echo "--- setup"; cat $SETUP; echo "--- dmesg"; dmesg | tail -n 40; }
-up=
-: > $SETUP
-for try in 1 2 3; do
-  echo "try $try" >> $SETUP
-  { modprobe dummy_hcd && modprobe g_ether && sh "$G" start; } >> $SETUP 2>&1 && { up=1; break; }
-  { sh "$G" stop; modprobe -r g_ether dummy_hcd; } >> $SETUP 2>&1; sleep 0.5
-done
-[ -n "$up" ] || { fail "set up dummy_hcd + gadget"; setup_output; exit 1; }
+{ modprobe dummy_hcd && modprobe g_ether && sh "$G" start; } > $SETUP 2>&1 \
+  || { fail "set up dummy_hcd + gadget"; setup_output; exit 1; }
 for _ in $(seq 25); do [ -e /sys/class/net/usb0 ] && break; sleep 0.2; done
 host=$(tr -d '\0' < /sys/kernel/config/usb_gadget/lpl/functions/ecm.usb0/host_addr)
-HIF=
-for _ in $(seq 25); do
-  for i in /sys/class/net/*; do [ "$(cat "$i/address")" = "$host" ] && HIF=${i##*/}; done
-  [ -n "$HIF" ] && break; sleep 0.2
-done
+# the host side by its MAC; udev renames it (usb1 -> enx...) just after it appears: the
+# name only once udev is done with it, else "ip link set usb1" may find nothing
+hif() { HIF=; for i in /sys/class/net/*; do [ "$(cat "$i/address")" = "$host" ] && HIF=${i##*/}; done; }
+for _ in $(seq 25); do hif; [ -n "$HIF" ] && break; sleep 0.2; done
+udevadm settle -t 10; hif
 [ -e /sys/class/net/usb0 ] && [ -n "$HIF" ] || { fail "usb0 and its host side ($host)"; setup_output; exit 1; }
 ip link set usb0 up && ip addr add 10.66.0.1/24 dev usb0
 ip netns add $NS && ip link set "$HIF" netns $NS \

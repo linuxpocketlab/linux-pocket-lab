@@ -5,6 +5,12 @@
 # dummy_hcd is a fake USB controller with the host side in the same machine; g_ether is
 # loaded first, as it is built into the OnePlus 6 kernel, so usb-gadget.sh has to release
 # it. Prints PASS/FAIL lines; exit 1 if any check failed. Cleans up.
+# dummy_hcd (the fake controller) is loaded once and never unloaded during a run: after
+# the ECM gadget's usb0 goes, the kernel keeps its empty "net" class directory under
+# gadget.0 (6.12, seen in the VM: also without g_ether). Reloaded, dummy_hcd's new
+# gadget.0 can get the old one's address, the kernel finds that stale directory, and
+# gadget starts fail ("kobject_add_internal failed for usb0 (error: -2 parent: net)"),
+# mostly for the rest of the boot. A phone never unloads its controller.
 S=/tmp/usb-gadget-under-test.sh
 G=/sys/kernel/config/usb_gadget/lpl
 UDC=/sys/class/udc/dummy_udc.0
@@ -13,7 +19,7 @@ pass() { echo "PASS  usb: $1"; }
 fail() { echo "FAIL  usb: $1"; FAILED=1; }
 cleanup() {
   sh "$S" stop >/dev/null 2>&1
-  modprobe -r g_ether dummy_hcd 2>/dev/null
+  modprobe -r g_ether 2>/dev/null       # not dummy_hcd (above)
 }
 trap cleanup EXIT
 
